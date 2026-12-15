@@ -1,0 +1,204 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #1F1F1D;
+    background-color: #FFFFFF;
+  }
+}
+
+/* Subtle Notion-style scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #DCDCD8;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #C2C2BC;
+}
+
+/* Google Docs + Notion Hybrid Rich Document Styles */
+.slate-doc-editor .ProseMirror {
+  outline: none;
+  min-height: 280px;
+  font-size: 15px;
+  line-height: 1.72;
+  color: #242422;
+}
+
+.slate-doc-editor .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #B4B3AE;
+  pointer-events: none;
+  height: 0;
+}
+
+.slate-doc-editor .ProseMirror h1 {
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: #1F1F1D;
+  margin-top: 1.4em;
+  margin-bottom: 0.45em;
+}
+.slate-doc-editor .ProseMirror h1:first-child {
+  margin-top: 0.2em;
+}
+
+.slate-doc-editor .ProseMirror h2 {
+  font-size: 1.32rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  color: #1F1F1D;
+  margin-top: 1.3em;
+  margin-bottom: 0.4em;
+}
+
+.slate-doc-editor .ProseMirror h3 {
+  font-size: 1.08rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #2F2F2C;
+  margin-top: 1.1em;
+  margin-bottom: 0.3em;
+}
+
+.slate-doc-editor .ProseMirror p {
+  margin-top: 0.45em;
+  margin-bottom: 0.45em;
+}
+
+.slate-doc-editor .ProseMirror ul:not([data-type="taskList"]) {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.slate-doc-editor .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.slate-doc-editor .ProseMirror li {
+  margin: 0.2em 0;
+}
+
+.slate-doc-editor .ProseMirror ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0.2rem;
+  margin: 0.5em 0;
+}
+
+.slate-doc-editor .ProseMirror ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin: 0.3em 0;
+}
+
+.slate-doc-editor .ProseMirror ul[data-type="taskList"] li > label {
+  margin-top: 0.22rem;
+  user-select: none;
+  cursor: pointer;
+}
+
+.slate-doc-editor .ProseMirror ul[data-type="taskList"] li > label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: #1F1F1D;
+  cursor: pointer;
+}
+
+.slate-doc-editor .ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div {
+  text-decoration: line-through;
+  color: #9B9A97;
+}
+
+.slate-doc-editor .ProseMirror blockquote {
+  border-left: 3px solid #D4D4CE;
+  background: #FAFAF9;
+  padding: 0.55rem 0.95rem;
+  margin: 0.8em 0;
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: #4A4945;
+}
+
+.slate-doc-editor .ProseMirror code {
+  background: #F3F3F0;
+  border: 1px solid #E8E8E4;
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+  font-size: 0.88em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #B42318;
+}
+
+.slate-doc-editor .ProseMirror pre {
+  background: #F7F7F5;
+  border: 1px solid #E8E8E5;
+  border-radius: 0.65rem;
+  padding: 0.85rem 1rem;
+  margin: 0.8em 0;
+  overflow-x: auto;
+}
+
+.slate-doc-editor .ProseMirror pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: #1F1F1D;
+  font-size: 0.86em;
+}
+
+.slate-doc-editor .ProseMirror mark {
+  background-color: #FEF08A;
+  border-radius: 3px;
+  padding: 0.05em 0.15em;
+}
+
+.slate-doc-editor .ProseMirror a {
+  color: #1D5FA7;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.slate-doc-editor .ProseMirror hr {
+  border: none;
+  border-top: 1px solid #E8E8E5;
+  margin: 1.4em 0;
+}
+
+.slate-doc-editor .ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.9em 0;
+  table-layout: fixed;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.slate-doc-editor .ProseMirror td,
+.slate-doc-editor .ProseMirror th {
+  border: 1px solid #E2E2DE;
+  padding: 0.45rem 0.65rem;
+  vertical-align: top;
+  min-width: 80px;
+}
+
+.slate-doc-editor .ProseMirror th {
+  background: #FAFAF9;
+  font-weight: 600;
+  text-align: left;
+}

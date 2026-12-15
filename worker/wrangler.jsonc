@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "slate-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-15",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "slate-db",
+      "database_id": "823b0a43-2fa9-4eca-b41f-08beff0fc5d5"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "MEDIA_KV",
+      "id": "933270097e6248099cdeb4ae006f8cb1"
+    }
+  ]
+}
