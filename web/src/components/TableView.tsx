@@ -365,23 +365,44 @@ export function TableView({
                     const strVal = typeof val === "string" ? val : "";
                     const opt = col.options?.find((o) => o.label === strVal);
                     return (
-                      <td key={col.id} className="py-2 px-3 border-r border-[#EFEFEC]">
-                        <select
-                          value={strVal}
-                          onChange={(e) =>
-                            onUpdateRow(row.id, { properties: { [col.id]: e.target.value } })
-                          }
-                          className={`text-[12px] font-medium px-2.5 py-0.5 rounded-full border cursor-pointer focus:outline-none appearance-none whitespace-nowrap ${getPillStyle(
-                            opt?.color
-                          )}`}
-                        >
-                          <option value="">—</option>
-                          {(col.options || []).map((o) => (
-                            <option key={o.label} value={o.label}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
+                      <td
+                        key={col.id}
+                        className="py-2 px-3 border-r border-[#EFEFEC]"
+                        onClick={() => {
+                          if (!isEditing) setEditingCell({ rowId: row.id, colId: col.id });
+                        }}
+                      >
+                        {isEditing ? (
+                          <select
+                            autoFocus
+                            value={strVal}
+                            onBlur={() => setEditingCell(null)}
+                            onChange={(e) => {
+                              setEditingCell(null);
+                              onUpdateRow(row.id, { properties: { [col.id]: e.target.value } });
+                            }}
+                            className={`text-[12px] font-medium px-2.5 py-0.5 rounded-full border cursor-pointer focus:outline-none whitespace-nowrap ${getPillStyle(
+                              opt?.color
+                            )}`}
+                          >
+                            <option value="">—</option>
+                            {(col.options || []).map((o) => (
+                              <option key={o.label} value={o.label}>
+                                {o.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : strVal ? (
+                          <span
+                            className={`inline-block text-[12px] font-medium px-2.5 py-0.5 rounded-full border cursor-pointer whitespace-nowrap hover:brightness-95 transition ${getPillStyle(
+                              opt?.color
+                            )}`}
+                          >
+                            {strVal}
+                          </span>
+                        ) : (
+                          <span className="text-[#C2C2BC] text-[12px] cursor-pointer">—</span>
+                        )}
                       </td>
                     );
                   }
@@ -569,15 +590,30 @@ export function TableView({
                   if (col.type === "date") {
                     const strVal = typeof val === "string" ? val : "";
                     return (
-                      <td key={col.id} className="py-2 px-3 border-r border-[#EFEFEC]">
-                        <input
-                          type="date"
-                          value={strVal}
-                          onChange={(e) =>
-                            onUpdateRow(row.id, { properties: { [col.id]: e.target.value } })
-                          }
-                          className="text-[12.5px] text-[#4A4945] bg-transparent focus:outline-none cursor-pointer"
-                        />
+                      <td
+                        key={col.id}
+                        className="py-2 px-3 border-r border-[#EFEFEC]"
+                        onClick={() => {
+                          if (!isEditing) setEditingCell({ rowId: row.id, colId: col.id });
+                        }}
+                      >
+                        {isEditing ? (
+                          <input
+                            autoFocus
+                            type="date"
+                            value={strVal}
+                            onBlur={() => setEditingCell(null)}
+                            onChange={(e) => {
+                              setEditingCell(null);
+                              onUpdateRow(row.id, { properties: { [col.id]: e.target.value } });
+                            }}
+                            className="text-[12.5px] text-[#4A4945] bg-white border border-[#1F1F1D] rounded px-1.5 py-0.5 focus:outline-none cursor-pointer"
+                          />
+                        ) : (
+                          <span className="text-[12.5px] text-[#4A4945] whitespace-nowrap cursor-pointer">
+                            {strVal || <span className="text-[#C2C2BC]">—</span>}
+                          </span>
+                        )}
                       </td>
                     );
                   }

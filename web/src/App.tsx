@@ -66,7 +66,7 @@ export function App() {
   const [rows, setRows] = useState<RowItem[]>([]);
   const [rowsTotal, setRowsTotal] = useState(0);
   const [rowsOffset, setRowsOffset] = useState(0);
-  const [pageSize, setPageSize] = useState(100);
+  const [pageSize, setPageSize] = useState(50);
   const [rowsLoading, setRowsLoading] = useState(false);
   const [rowsError, setRowsError] = useState<string | null>(null);
   const fetchSeqRef = useRef(0);
