@@ -1,10 +1,12 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Bot,
   ExternalLink,
   File as FileIcon,
   Image as ImageIcon,
   Link2,
+  Loader2,
   Music,
   Plus,
   SlidersHorizontal,
@@ -30,6 +32,10 @@ import { DocCellPicker } from "./DocCellPicker";
 export function TableView({
   database,
   rows,
+  totalRows,
+  hasMore,
+  loadingMore,
+  onLoadMore,
   onOpenRow,
   onOpenDoc,
   onCreateRow,
@@ -40,6 +46,10 @@ export function TableView({
 }: {
   database: Database;
   rows: RowItem[];
+  totalRows?: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onOpenRow: (rowId: string) => void;
   onOpenDoc: (docId: string) => void;
   onCreateRow: (title?: string) => void;
@@ -51,6 +61,7 @@ export function TableView({
   onCustomizeTable: () => void;
   onMediaChanged: () => void;
 }) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const [addingCol, setAddingCol] = useState(false);
   const [newColName, setNewColName] = useState("");
   const [newColType, setNewColType] = useState<ColumnType>("text");
@@ -261,8 +272,38 @@ export function TableView({
     );
   }
 
+  const colCount = database.columns.length + (hasCustomMediaCols ? 3 : 4);
+
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 43,
+    overscan: 12,
+  });
+
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const paddingTop = virtualItems.length > 0 ? virtualItems[0].start : 0;
+  const paddingBottom =
+    virtualItems.length > 0
+      ? Math.max(0, rowVirtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end)
+      : 0;
+
+  // Auto-load next batch as user scrolls near bottom of loaded rows
+  useEffect(() => {
+    if (!hasMore || loadingMore || !onLoadMore || virtualItems.length === 0) return;
+    const last = virtualItems[virtualItems.length - 1];
+    if (last && last.index >= rows.length - 15) {
+      onLoadMore();
+    }
+  }, [virtualItems, rows.length, hasMore, loadingMore, onLoadMore]);
+
+  // Reset scroll top when switching databases
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [database.id]);
+
   return (
-    <div className="w-full overflow-x-auto pb-28">
+    <div className="w-full">
       {/* Shared hidden file picker for inline cell uploads */}
       <input
         ref={cellFileRef}
@@ -276,11 +317,23 @@ export function TableView({
         className="hidden"
       />
 
-      <div className="w-max min-w-full border border-[#E8E8E5] rounded-xl bg-white">
-        <table className="w-full border-collapse text-left">
-          <thead>
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          if (!hasMore || loadingMore || !onLoadMore) return;
+          const el = e.currentTarget;
+          if (el.scrollHeight - el.scrollTop - el.clientHeight < 360) {
+            onLoadMore();
+          }
+        }}
+        className={`w-full overflow-auto border border-[#E8E8E5] rounded-xl bg-white max-h-[calc(100vh-235px)] ${
+          rows.length <= 8 ? "pb-24" : ""
+        }`}
+      >
+        <table className="w-max min-w-full border-collapse text-left">
+          <thead className="sticky top-0 z-10">
             <tr className="bg-[#FAFAF9] border-b border-[#E8E8E5] text-[12px] font-medium text-[#787774]">
-              <th className="py-2.5 px-3.5 border-r border-[#EFEFEC] w-[26%] rounded-tl-xl">
+              <th className="py-2.5 px-3.5 border-r border-[#EFEFEC] min-w-[260px] max-w-[420px]">
                 Title
               </th>
               {database.columns.map((col) => (
@@ -297,7 +350,7 @@ export function TableView({
                 <th className="py-2.5 px-3 border-r border-[#EFEFEC] whitespace-nowrap">Media</th>
               )}
               <th className="py-2.5 px-3 border-r border-[#EFEFEC] whitespace-nowrap">Updated</th>
-              <th className="py-2 px-2 w-10 text-center relative rounded-tr-xl">
+              <th className="py-2 px-2 w-10 text-center relative">
                 <button
                   onClick={() => setAddingCol((v) => !v)}
                   title="Quick add column"
@@ -309,13 +362,22 @@ export function TableView({
             </tr>
           </thead>
           <tbody className="divide-y divide-[#EFEFEC] text-[13.5px]">
-            {rows.map((row) => (
+            {paddingTop > 0 && (
+              <tr aria-hidden="true">
+                <td colSpan={colCount} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
+              </tr>
+            )}
+            {virtualItems.map((vRow) => {
+              const row = rows[vRow.index];
+              if (!row) return null;
+              return (
               <tr
                 key={row.id}
+                data-index={vRow.index}
                 className="group hover:bg-[#FAFAF8] transition-colors align-middle"
               >
                 {/* Title Cell with Notion Hover OPEN button */}
-                <td className="py-2.5 px-3.5 border-r border-[#EFEFEC]">
+                <td className="py-2.5 px-3.5 border-r border-[#EFEFEC] max-w-[420px]">
                   <div className="flex items-center justify-between gap-2">
                     <button
                       onClick={() => onOpenRow(row.id)}
@@ -323,6 +385,11 @@ export function TableView({
                     >
                       <IconGlyph name={row.icon} className="w-4 h-4 text-[#787774] shrink-0" />
                       <span className="truncate">{row.title}</span>
+                      {row.match_source === "body" && (
+                        <span className="shrink-0 text-[10px] font-medium text-[#787774] bg-[#F3F3F0] border border-[#E6E6E2] rounded px-1.5 py-0.5 no-underline">
+                          Body match
+                        </span>
+                      )}
                     </button>
                     <button
                       onClick={() => onOpenRow(row.id)}
@@ -697,11 +764,44 @@ export function TableView({
                 </td>
                 <td />
               </tr>
-            ))}
+              );
+            })}
+            {paddingBottom > 0 && (
+              <tr aria-hidden="true">
+                <td colSpan={colCount} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
+              </tr>
+            )}
+
+            {/* Infinite-scroll status row */}
+            {(loadingMore || hasMore) && (
+              <tr>
+                <td colSpan={colCount} className="py-2.5 px-3.5 bg-[#FAFAF9]">
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => onLoadMore?.()}
+                    className="inline-flex items-center gap-2 text-[12.5px] text-[#666560] hover:text-[#1F1F1D] cursor-pointer disabled:opacity-60"
+                  >
+                    {loadingMore ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Loading more rows...</span>
+                      </>
+                    ) : (
+                      <span>
+                        Loaded {rows.length.toLocaleString()}
+                        {totalRows ? ` of ${totalRows.toLocaleString()}` : ""} rows — scroll or
+                        click to load more
+                      </span>
+                    )}
+                  </button>
+                </td>
+              </tr>
+            )}
 
             {/* Quick Inline Add Row */}
             <tr>
-              <td colSpan={database.columns.length + (hasCustomMediaCols ? 3 : 4)} className="p-0">
+              <td colSpan={colCount} className="p-0">
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();

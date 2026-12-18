@@ -124,6 +124,8 @@ export const api = {
       q?: string;
       filter_col?: string;
       filter_val?: string;
+      filter_col2?: string;
+      filter_val2?: string;
       sort?: "position" | "title_asc" | "title_desc" | "updated_desc";
     } = {}
   ) => {
@@ -135,6 +137,10 @@ export const api = {
       params.set("filter_col", opts.filter_col);
       params.set("filter_val", opts.filter_val);
     }
+    if (opts.filter_col2 && opts.filter_val2) {
+      params.set("filter_col2", opts.filter_col2);
+      params.set("filter_val2", opts.filter_val2);
+    }
     if (opts.sort && opts.sort !== "position") params.set("sort", opts.sort);
     const qs = params.toString();
     return request<{
@@ -145,6 +151,41 @@ export const api = {
       has_more: boolean;
       next_offset: number | null;
     }>(`/api/databases/${databaseId}/rows${qs ? `?${qs}` : ""}`);
+  },
+  listGroupedRows: (
+    databaseId: string,
+    groupBy: string,
+    opts: {
+      per_group_limit?: number;
+      q?: string;
+      filter_col?: string;
+      filter_val?: string;
+      sort?: "position" | "title_asc" | "title_desc" | "updated_desc";
+    } = {}
+  ) => {
+    const params = new URLSearchParams();
+    params.set("group_by", groupBy);
+    params.set("per_group_limit", String(opts.per_group_limit ?? 25));
+    if (opts.q?.trim()) params.set("q", opts.q.trim());
+    if (opts.filter_col && opts.filter_val) {
+      params.set("filter_col", opts.filter_col);
+      params.set("filter_val", opts.filter_val);
+    }
+    if (opts.sort && opts.sort !== "position") params.set("sort", opts.sort);
+    return request<{
+      group_by: string;
+      total: number;
+      per_group_limit: number;
+      groups: Record<
+        string,
+        {
+          total: number;
+          rows: RowItem[];
+          has_more: boolean;
+          next_offset: number | null;
+        }
+      >;
+    }>(`/api/databases/${databaseId}/rows?${params.toString()}`);
   },
   createRow: (
     databaseId: string,

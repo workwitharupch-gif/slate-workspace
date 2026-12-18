@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpDown,
-  ChevronLeft,
-  ChevronRight,
   Filter,
   Kanban,
   LayoutGrid,
@@ -55,21 +53,28 @@ function viewIcon(type: ViewType) {
   }
 }
 
+const LAZY_BATCH_SIZE = 60;
+
 export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [databases, setDatabases] = useState<Database[]>([]);
   const [docsDb, setDocsDb] = useState<Database | null>(null);
   const [docsRefreshTick, setDocsRefreshTick] = useState(0);
+  const [boardRefreshTick, setBoardRefreshTick] = useState(0);
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [activeNav, setActiveNav] = useState<NavSection>({ type: "database", id: "" });
   const [rows, setRows] = useState<RowItem[]>([]);
   const [rowsTotal, setRowsTotal] = useState(0);
-  const [rowsOffset, setRowsOffset] = useState(0);
-  const [pageSize, setPageSize] = useState(50);
+  const [boardTotal, setBoardTotal] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [rowsLoading, setRowsLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [rowsError, setRowsError] = useState<string | null>(null);
   const fetchSeqRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const rowsLengthRef = useRef(0);
+  rowsLengthRef.current = rows.length;
   const [activeViewId, setActiveViewId] = useState<string>("");
   const [searchFilter, setSearchFilter] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -137,8 +142,6 @@ export function App() {
       dbId: string,
       opts?: {
         clearFirst?: boolean;
-        offset?: number;
-        limit?: number;
         q?: string;
         filterCol?: string;
         filterVal?: string;
@@ -147,36 +150,85 @@ export function App() {
     ) => {
       if (!dbId) return;
       const seq = ++fetchSeqRef.current;
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
       if (opts?.clearFirst) {
         setRows([]);
         setRowsTotal(0);
+        setHasMore(false);
       }
       setRowsLoading(true);
       setRowsError(null);
       try {
         const res = await api.listRows(dbId, {
-          limit: opts?.limit ?? pageSize,
-          offset: opts?.offset ?? rowsOffset,
+          limit: LAZY_BATCH_SIZE,
+          offset: 0,
           q: opts?.q !== undefined ? opts.q : debouncedSearch,
           filter_col: opts?.filterCol ?? primarySelectCol?.id,
           filter_val: opts?.filterVal !== undefined ? opts.filterVal : effectiveStatusFilter,
           sort: opts?.sort ?? (sortAsc ? "title_asc" : "position"),
         });
         if (seq !== fetchSeqRef.current) return;
-        setRows(res.rows || []);
-        setRowsTotal(typeof res.total === "number" ? res.total : (res.rows || []).length);
+        const nextRows = res.rows || [];
+        const total = typeof res.total === "number" ? res.total : nextRows.length;
+        setRows(nextRows);
+        setRowsTotal(total);
+        setHasMore(Boolean(res.has_more && nextRows.length < total));
         setRowsError(null);
       } catch (err) {
         if (seq !== fetchSeqRef.current) return;
         setRows([]);
         setRowsTotal(0);
+        setHasMore(false);
         setRowsError(err instanceof Error ? err.message : "Failed to load table rows");
       } finally {
         if (seq === fetchSeqRef.current) setRowsLoading(false);
       }
     },
-    [pageSize, rowsOffset, debouncedSearch, primarySelectCol?.id, effectiveStatusFilter, sortAsc]
+    [debouncedSearch, primarySelectCol?.id, effectiveStatusFilter, sortAsc]
   );
+
+  const activeDbId = activeNav.type === "database" ? activeNav.id : "";
+
+  const loadMoreRows = useCallback(async () => {
+    if (!activeDbId || !hasMore || loadingMoreRef.current) return;
+    const seq = fetchSeqRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const res = await api.listRows(activeDbId, {
+        limit: LAZY_BATCH_SIZE,
+        offset: rowsLengthRef.current,
+        q: debouncedSearch,
+        filter_col: primarySelectCol?.id,
+        filter_val: effectiveStatusFilter,
+        sort: sortAsc ? "title_asc" : "position",
+      });
+      if (seq !== fetchSeqRef.current) return;
+      const incoming = res.rows || [];
+      setRows((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        const merged = [...prev];
+        for (const r of incoming) {
+          if (!seen.has(r.id)) {
+            seen.add(r.id);
+            merged.push(r);
+          }
+        }
+        const total = typeof res.total === "number" ? res.total : merged.length;
+        setRowsTotal(total);
+        setHasMore(Boolean(res.has_more && incoming.length > 0 && merged.length < total));
+        return merged;
+      });
+    } catch {
+      // keep already loaded rows; user can scroll/click to retry
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [activeDbId, hasMore, debouncedSearch, primarySelectCol?.id, effectiveStatusFilter, sortAsc]);
 
   useEffect(() => {
     api
@@ -194,18 +246,17 @@ export function App() {
   useEffect(() => {
     const t = setTimeout(() => {
       setDebouncedSearch(searchFilter);
-      setRowsOffset(0);
     }, 220);
     return () => clearTimeout(t);
   }, [searchFilter]);
 
   // Reset per-table state immediately when switching tables (prevents stale rows!)
-  const activeDbId = activeNav.type === "database" ? activeNav.id : "";
   useEffect(() => {
     if (!activeDbId) return;
     setRows([]);
     setRowsTotal(0);
-    setRowsOffset(0);
+    setBoardTotal(null);
+    setHasMore(false);
     setRowsError(null);
     setStatusFilter("");
     setSearchFilter("");
@@ -214,10 +265,10 @@ export function App() {
   }, [activeDbId]);
 
   useEffect(() => {
-    if (user && activeDbId) {
-      refreshRows(activeDbId);
+    if (user && activeDbId && activeView.type !== "board") {
+      refreshRows(activeDbId, { clearFirst: true });
     }
-  }, [user, activeDbId, refreshRows]);
+  }, [user, activeDbId, activeView.type, refreshRows]);
 
   useEffect(() => {
     if (!currentDb) return;
@@ -252,7 +303,12 @@ export function App() {
   ) {
     if (!currentDb) return;
     const res = await api.createRow(currentDb.id, { title, properties: extraProps });
-    await Promise.all([refreshRows(currentDb.id), refreshDatabases()]);
+    if (activeView.type === "board") {
+      setBoardRefreshTick((t) => t + 1);
+      await refreshDatabases();
+    } else {
+      await Promise.all([refreshRows(currentDb.id), refreshDatabases()]);
+    }
     if (title === "Untitled") {
       openPage(res.row.id, false, currentDb);
     }
@@ -262,8 +318,15 @@ export function App() {
     rowId: string,
     patch: { title?: string; properties?: Record<string, PropertyValue> }
   ) {
-    await api.updateRow(rowId, patch);
-    if (currentDb) await Promise.all([refreshRows(currentDb.id), refreshDatabases()]);
+    const res = await api.updateRow(rowId, patch);
+    if (activeView.type === "board") {
+      await refreshDatabases();
+    } else if (res.row) {
+      setRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, ...res.row } : r)));
+      await refreshDatabases();
+    } else if (currentDb) {
+      await Promise.all([refreshRows(currentDb.id), refreshDatabases()]);
+    }
   }
 
   async function handleAddColumn(col: ColumnDef) {
@@ -360,7 +423,8 @@ export function App() {
             if (nav.type === "database" && (activeNav.type !== "database" || nav.id !== activeNav.id)) {
               setRows([]);
               setRowsTotal(0);
-              setRowsOffset(0);
+              setBoardTotal(null);
+              setHasMore(false);
               setRowsError(null);
               setStatusFilter("");
               setSearchFilter("");
@@ -533,16 +597,42 @@ export function App() {
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2 pb-1.5">
+                <div className="flex items-center gap-2 pb-1.5 flex-wrap">
+                  {/* Persistent Row Count Pill (always visible, including <=100 results) */}
+                  {(() => {
+                    const count =
+                      activeView.type === "board"
+                        ? boardTotal ?? currentDb.row_count ?? 0
+                        : rowsLoading && rows.length === 0
+                        ? currentDb.row_count ?? 0
+                        : rowsTotal;
+                    const isFiltered = Boolean(debouncedSearch.trim() || effectiveStatusFilter);
+                    return (
+                      <span
+                        data-testid="row-count-badge"
+                        className="inline-flex items-center gap-1.5 text-[12px] text-[#666560] bg-[#FAFAF9] border border-[#E8E8E5] rounded-lg px-2.5 py-1 tabular-nums whitespace-nowrap"
+                      >
+                        {rowsLoading && activeView.type !== "board" && (
+                          <Loader2 className="w-3 h-3 animate-spin text-[#8E8D89]" />
+                        )}
+                        <strong className="font-semibold text-[#1F1F1D]">
+                          {count.toLocaleString()}
+                        </strong>{" "}
+                        {isFiltered
+                          ? `matching ${count === 1 ? "row" : "rows"}`
+                          : count === 1
+                          ? "row"
+                          : "rows"}
+                      </span>
+                    );
+                  })()}
+
                   {statusOptions.length > 0 && (
                     <div className="inline-flex items-center gap-1 text-[12.5px] text-[#666560] bg-[#FAFAF9] border border-[#E8E8E5] rounded-lg px-2 py-1">
                       <Filter className="w-3.5 h-3.5 text-[#8E8D89]" />
                       <select
                         value={statusFilter}
-                        onChange={(e) => {
-                          setStatusFilter(e.target.value);
-                          setRowsOffset(0);
-                        }}
+                        onChange={(e) => setStatusFilter(e.target.value)}
                         className="bg-transparent focus:outline-none cursor-pointer"
                       >
                         <option value="">
@@ -560,10 +650,7 @@ export function App() {
                   )}
 
                   <button
-                    onClick={() => {
-                      setSortAsc((v) => !v);
-                      setRowsOffset(0);
-                    }}
+                    onClick={() => setSortAsc((v) => !v)}
                     className={`inline-flex items-center gap-1 text-[12.5px] px-2.5 py-1 rounded-lg border cursor-pointer transition ${
                       sortAsc
                         ? "bg-[#EAEAE6] border-[#CFCFCA] text-[#1F1F1D]"
@@ -579,8 +666,18 @@ export function App() {
                       value={searchFilter}
                       onChange={(e) => setSearchFilter(e.target.value)}
                       placeholder="Filter..."
-                      className="w-[140px] focus:w-[190px] transition-all pl-7 pr-2.5 py-1 text-[12.5px] bg-[#FAFAF9] border border-[#E8E8E5] rounded-lg focus:outline-none focus:bg-white focus:border-[#1F1F1D]"
+                      className="w-[140px] focus:w-[190px] transition-all pl-7 pr-6 py-1 text-[12.5px] bg-[#FAFAF9] border border-[#E8E8E5] rounded-lg focus:outline-none focus:bg-white focus:border-[#1F1F1D]"
                     />
+                    {searchFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchFilter("")}
+                        title="Clear filter"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-[#9B9A97] hover:text-[#1F1F1D] cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
 
                   <button
@@ -627,8 +724,8 @@ export function App() {
                 </div>
               )}
 
-              {/* Error / Loading State Banner */}
-              {rowsError && (
+              {/* Error / Loading State Banner (Table / List / Gallery) */}
+              {activeView.type !== "board" && rowsError && (
                 <div className="mb-4 p-4 bg-[#FDECEC] border border-[#F7C6C6] rounded-xl flex flex-wrap items-center justify-between gap-3 text-[13px] text-[#B42318]">
                   <div className="flex items-center gap-2 min-w-0">
                     <AlertCircle className="w-4 h-4 shrink-0" />
@@ -644,74 +741,41 @@ export function App() {
                 </div>
               )}
 
-              {rowsLoading && rows.length === 0 && !rowsError ? (
+              {activeView.type === "board" ? (
+                <BoardView
+                  database={currentDb}
+                  view={activeView}
+                  searchQuery={debouncedSearch}
+                  filterCol={primarySelectCol?.id}
+                  filterVal={effectiveStatusFilter}
+                  sort={sortAsc ? "title_asc" : "position"}
+                  refreshTick={boardRefreshTick}
+                  onTotalChange={setBoardTotal}
+                  onOpenRow={(id) => openPage(id, false, currentDb)}
+                  onCreateRowInGroup={(colId, val) =>
+                    handleCreateRow("Untitled", { [colId]: val })
+                  }
+                  onMoveRowToGroup={(rowId, colId, val) =>
+                    handleUpdateRow(rowId, { properties: { [colId]: val } })
+                  }
+                  onAddStageOption={handleAddStageOption}
+                  onChangeGroupBy={handleChangeBoardGroupBy}
+                />
+              ) : rowsLoading && rows.length === 0 && !rowsError ? (
                 <div className="py-16 flex items-center justify-center gap-2 text-[13.5px] text-[#787774] border border-[#E8E8E5] rounded-xl bg-[#FAFAF9]">
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>Loading {currentDb.title}...</span>
                 </div>
               ) : !rowsError ? (
                 <>
-                  {/* Pagination Summary Bar (Top — shown for large tables > pageSize or when filtering) */}
-                  {(rowsTotal > pageSize || rowsLoading) && (
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[#666560] bg-[#FAFAF9] border border-[#E8E8E5] rounded-lg px-3.5 py-2">
-                      <div className="flex items-center gap-2">
-                        {rowsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#787774]" />}
-                        <span>
-                          Showing{" "}
-                          <strong className="text-[#1F1F1D]">
-                            {rowsTotal === 0 ? 0 : rowsOffset + 1}–
-                            {Math.min(rowsOffset + rows.length, rowsTotal)}
-                          </strong>{" "}
-                          of <strong className="text-[#1F1F1D]">{rowsTotal.toLocaleString()}</strong>{" "}
-                          {rowsTotal === 1 ? "row" : "rows"}
-                          {debouncedSearch.trim() ? ` matching "${debouncedSearch.trim()}"` : ""}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <label className="inline-flex items-center gap-1.5 text-[12px] text-[#787774]">
-                          <span>Per page</span>
-                          <select
-                            value={pageSize}
-                            onChange={(e) => {
-                              setPageSize(Number(e.target.value));
-                              setRowsOffset(0);
-                            }}
-                            className="bg-white border border-[#DCDCD8] rounded-md px-1.5 py-0.5 text-[#1F1F1D] cursor-pointer"
-                          >
-                            <option value={50}>50</option>
-                            <option value={100}>100</option>
-                            <option value={250}>250</option>
-                          </select>
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <button
-                            disabled={rowsOffset === 0 || rowsLoading}
-                            onClick={() => setRowsOffset((o) => Math.max(0, o - pageSize))}
-                            className="inline-flex items-center gap-0.5 px-2 py-1 bg-white hover:bg-[#EFEFEC] disabled:opacity-40 border border-[#DCDCD8] rounded-md text-[12px] font-medium text-[#1F1F1D] cursor-pointer disabled:cursor-not-allowed"
-                          >
-                            <ChevronLeft className="w-3.5 h-3.5" /> Prev
-                          </button>
-                          <span className="px-2 text-[12px] text-[#55544F] tabular-nums">
-                            Page {Math.floor(rowsOffset / pageSize) + 1} of{" "}
-                            {Math.max(1, Math.ceil(rowsTotal / pageSize))}
-                          </span>
-                          <button
-                            disabled={rowsOffset + rows.length >= rowsTotal || rowsLoading}
-                            onClick={() => setRowsOffset((o) => o + pageSize)}
-                            className="inline-flex items-center gap-0.5 px-2 py-1 bg-white hover:bg-[#EFEFEC] disabled:opacity-40 border border-[#DCDCD8] rounded-md text-[12px] font-medium text-[#1F1F1D] cursor-pointer disabled:cursor-not-allowed"
-                          >
-                            Next <ChevronRight className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Active View Renderer */}
                   {activeView.type === "table" && (
                     <TableView
                       database={currentDb}
                       rows={displayedRows}
+                      totalRows={rowsTotal}
+                      hasMore={hasMore}
+                      loadingMore={loadingMore}
+                      onLoadMore={loadMoreRows}
                       onOpenRow={(id) => openPage(id, false, currentDb)}
                       onOpenDoc={(docId) => openPage(docId, true, currentDb)}
                       onCreateRow={(t) => handleCreateRow(t || "Untitled")}
@@ -724,26 +788,14 @@ export function App() {
                       }}
                     />
                   )}
-                  {activeView.type === "board" && (
-                    <BoardView
-                      database={currentDb}
-                      view={activeView}
-                      rows={displayedRows}
-                      onOpenRow={(id) => openPage(id, false, currentDb)}
-                      onCreateRowInGroup={(colId, val) =>
-                        handleCreateRow("Untitled", { [colId]: val })
-                      }
-                      onMoveRowToGroup={(rowId, colId, val) =>
-                        handleUpdateRow(rowId, { properties: { [colId]: val } })
-                      }
-                      onAddStageOption={handleAddStageOption}
-                      onChangeGroupBy={handleChangeBoardGroupBy}
-                    />
-                  )}
                   {activeView.type === "list" && (
                     <ListView
                       database={currentDb}
                       rows={displayedRows}
+                      totalRows={rowsTotal}
+                      hasMore={hasMore}
+                      loadingMore={loadingMore}
+                      onLoadMore={loadMoreRows}
                       onOpenRow={(id) => openPage(id, false, currentDb)}
                       onCreateRow={() => handleCreateRow("Untitled")}
                     />
@@ -752,39 +804,13 @@ export function App() {
                     <GalleryView
                       database={currentDb}
                       rows={displayedRows}
+                      totalRows={rowsTotal}
+                      hasMore={hasMore}
+                      loadingMore={loadingMore}
+                      onLoadMore={loadMoreRows}
                       onOpenRow={(id) => openPage(id, false, currentDb)}
                       onCreateRow={() => handleCreateRow("Untitled")}
                     />
-                  )}
-
-                  {/* Bottom Pagination Bar for long pages */}
-                  {rowsTotal > pageSize && (
-                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[#666560] border-t border-[#EFEFEC] pt-3">
-                      <span>
-                        Showing {rowsOffset + 1}–{Math.min(rowsOffset + rows.length, rowsTotal)} of{" "}
-                        {rowsTotal.toLocaleString()} rows
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          disabled={rowsOffset === 0 || rowsLoading}
-                          onClick={() => setRowsOffset((o) => Math.max(0, o - pageSize))}
-                          className="inline-flex items-center gap-0.5 px-2.5 py-1 bg-white hover:bg-[#EFEFEC] disabled:opacity-40 border border-[#DCDCD8] rounded-md text-[12px] font-medium text-[#1F1F1D] cursor-pointer disabled:cursor-not-allowed"
-                        >
-                          <ChevronLeft className="w-3.5 h-3.5" /> Previous
-                        </button>
-                        <span className="px-2 text-[12px] text-[#55544F] tabular-nums">
-                          Page {Math.floor(rowsOffset / pageSize) + 1} /{" "}
-                          {Math.max(1, Math.ceil(rowsTotal / pageSize))}
-                        </span>
-                        <button
-                          disabled={rowsOffset + rows.length >= rowsTotal || rowsLoading}
-                          onClick={() => setRowsOffset((o) => o + pageSize)}
-                          className="inline-flex items-center gap-0.5 px-2.5 py-1 bg-white hover:bg-[#EFEFEC] disabled:opacity-40 border border-[#DCDCD8] rounded-md text-[12px] font-medium text-[#1F1F1D] cursor-pointer disabled:cursor-not-allowed"
-                        >
-                          Next <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
                   )}
                 </>
               ) : null}
@@ -808,13 +834,19 @@ export function App() {
             openPage(id, preferFull ?? fullPageMode, openRowDbOverride || currentDb)
           }
           onRowChanged={() => {
-            if (activeNav.type === "database" && currentDb) refreshRows(currentDb.id);
+            if (activeNav.type === "database" && currentDb) {
+              if (activeView.type === "board") setBoardRefreshTick((t) => t + 1);
+              else refreshRows(currentDb.id);
+            }
             if (activeNav.type === "docs") setDocsRefreshTick((t) => t + 1);
             refreshDatabases();
           }}
           onRowDeleted={() => {
             setOpenRowId(null);
-            if (activeNav.type === "database" && currentDb) refreshRows(currentDb.id);
+            if (activeNav.type === "database" && currentDb) {
+              if (activeView.type === "board") setBoardRefreshTick((t) => t + 1);
+              else refreshRows(currentDb.id);
+            }
             if (activeNav.type === "docs") setDocsRefreshTick((t) => t + 1);
             refreshDatabases();
           }}

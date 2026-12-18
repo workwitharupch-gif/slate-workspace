@@ -419,6 +419,7 @@ function serializeRow(row, attachments = [], commentsCount = 0) {
     attachments,
     comments_count: commentsCount,
     database_title: row.database_title ?? undefined,
+    match_source: row.__match_source ?? undefined,
   };
 }
 
@@ -449,23 +450,42 @@ async function resolveLinkedDocsMap(env, docIds) {
   return map;
 }
 
-async function enrichRows(env, requestUrl, rows) {
+async function enrichRows(env, requestUrl, rows, databaseId = null) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
+  const idSet = new Set(ids);
   const attRows = [];
   const cmtRows = [];
-  for (const batch of chunkArray(ids, D1_IN_CHUNK)) {
-    const placeholders = batch.map(() => "?").join(",");
+  if (databaseId && ids.length > D1_IN_CHUNK) {
+    // Fast 2-query path when hydrating >80 rows from a single table (e.g. multi-group board)
     const [attRes, cmtRes] = await Promise.all([
       env.DB.prepare(
-        `SELECT * FROM attachments WHERE row_id IN (${placeholders}) ORDER BY created_at ASC`
-      ).bind(...batch).all(),
+        `SELECT a.* FROM attachments a JOIN rows r ON r.id = a.row_id WHERE r.database_id = ? ORDER BY a.created_at ASC`
+      ).bind(databaseId).all(),
       env.DB.prepare(
-        `SELECT row_id, COUNT(*) as cnt FROM comments WHERE row_id IN (${placeholders}) GROUP BY row_id`
-      ).bind(...batch).all(),
+        `SELECT c.row_id, COUNT(*) as cnt FROM comments c JOIN rows r ON r.id = c.row_id WHERE r.database_id = ? GROUP BY c.row_id`
+      ).bind(databaseId).all(),
     ]);
-    if (attRes.results?.length) attRows.push(...attRes.results);
-    if (cmtRes.results?.length) cmtRows.push(...cmtRes.results);
+    for (const a of attRes.results || []) {
+      if (idSet.has(a.row_id)) attRows.push(a);
+    }
+    for (const c of cmtRes.results || []) {
+      if (idSet.has(c.row_id)) cmtRows.push(c);
+    }
+  } else {
+    for (const batch of chunkArray(ids, D1_IN_CHUNK)) {
+      const placeholders = batch.map(() => "?").join(",");
+      const [attRes, cmtRes] = await Promise.all([
+        env.DB.prepare(
+          `SELECT * FROM attachments WHERE row_id IN (${placeholders}) ORDER BY created_at ASC`
+        ).bind(...batch).all(),
+        env.DB.prepare(
+          `SELECT row_id, COUNT(*) as cnt FROM comments WHERE row_id IN (${placeholders}) GROUP BY row_id`
+        ).bind(...batch).all(),
+      ]);
+      if (attRes.results?.length) attRows.push(...attRes.results);
+      if (cmtRes.results?.length) cmtRows.push(...cmtRes.results);
+    }
   }
 
   const allLinkedIds = [];
@@ -1188,12 +1208,8 @@ async function deleteRowsBatchDomain(env, rowIds) {
   return { ok: true, deleted_count: deletedCount, requested_ids: uniqueIds };
 }
 
-async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
-  const limit = Math.min(500, Math.max(1, parseInt(opts.limit ?? 100, 10) || 100));
-  const offset = Math.max(0, parseInt(opts.offset ?? 0, 10) || 0);
+function buildRowsFilterSql(databaseId, opts = {}) {
   const includeSub = opts.include_subpages === true || opts.include_subpages === "true";
-  const includeBody = opts.include_body === true || opts.include_body === "true";
-
   let where = `database_id = ?`;
   const binds = [databaseId];
 
@@ -1208,38 +1224,71 @@ async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
     where += ` AND LOWER(COALESCE(CAST(json_extract(properties_json, '$.status') AS TEXT), '')) = LOWER(?)`;
     binds.push(String(opts.status));
   }
-  if (opts.filter_col && opts.filter_val !== undefined && opts.filter_val !== "") {
-    const col = String(opts.filter_col).trim();
+  const applyColFilter = (colRaw, valRaw) => {
+    if (!colRaw || valRaw === undefined || valRaw === null || valRaw === "") return;
+    const col = String(colRaw).trim();
     if (!/^[a-zA-Z0-9_-]+$/.test(col)) {
       throw { status: 400, message: "Invalid filter_col identifier" };
     }
-    where += ` AND LOWER(COALESCE(CAST(json_extract(properties_json, '$."${col}"') AS TEXT), '')) = LOWER(?)`;
-    binds.push(String(opts.filter_val));
-  }
-  if (opts.q && String(opts.q).trim()) {
-    const pattern = `%${String(opts.q).trim()}%`;
+    if (valRaw === "__EMPTY__") {
+      where += ` AND COALESCE(CAST(json_extract(properties_json, '$."${col}"') AS TEXT), '') = ''`;
+    } else {
+      where += ` AND LOWER(COALESCE(CAST(json_extract(properties_json, '$."${col}"') AS TEXT), '')) = LOWER(?)`;
+      binds.push(String(valRaw));
+    }
+  };
+  applyColFilter(opts.filter_col, opts.filter_val);
+  applyColFilter(opts.filter_col2, opts.filter_val2);
+
+  const qTrim = opts.q ? String(opts.q).trim() : "";
+  if (qTrim) {
+    const pattern = `%${qTrim}%`;
     where += ` AND (title LIKE ? OR properties_json LIKE ? OR doc_html LIKE ? OR blocks_json LIKE ?)`;
     binds.push(pattern, pattern, pattern, pattern);
   }
 
-  let orderBy = `position ASC, updated_at DESC`;
-  if (opts.sort === "title_asc") orderBy = `title COLLATE NOCASE ASC, position ASC`;
-  else if (opts.sort === "title_desc") orderBy = `title COLLATE NOCASE DESC, position ASC`;
-  else if (opts.sort === "updated_desc") orderBy = `updated_at DESC, position ASC`;
+  let baseOrderBy = `position ASC, updated_at DESC`;
+  if (opts.sort === "title_asc") baseOrderBy = `title COLLATE NOCASE ASC, position ASC`;
+  else if (opts.sort === "title_desc") baseOrderBy = `title COLLATE NOCASE DESC, position ASC`;
+  else if (opts.sort === "updated_desc") baseOrderBy = `updated_at DESC, position ASC`;
 
-  const selectCols = includeBody
+  let orderBy = baseOrderBy;
+  const rankBinds = [];
+  let matchSelect = "";
+  if (qTrim) {
+    const exact = qTrim;
+    const prefix = `${qTrim}%`;
+    const contains = `%${qTrim}%`;
+    orderBy = `CASE WHEN LOWER(title) = LOWER(?) THEN 0 WHEN LOWER(title) LIKE LOWER(?) THEN 1 WHEN LOWER(title) LIKE LOWER(?) THEN 2 WHEN LOWER(properties_json) LIKE LOWER(?) THEN 3 ELSE 4 END ASC, ${baseOrderBy}`;
+    rankBinds.push(exact, prefix, contains, contains);
+    matchSelect = `, CASE WHEN LOWER(title) LIKE LOWER(?) THEN 'title' WHEN LOWER(properties_json) LIKE LOWER(?) THEN 'property' ELSE 'body' END as __match_source`;
+  }
+
+  return { where, binds, qTrim, orderBy, rankBinds, matchSelect };
+}
+
+async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
+  const limit = Math.min(500, Math.max(1, parseInt(opts.limit ?? 100, 10) || 100));
+  const offset = Math.max(0, parseInt(opts.offset ?? 0, 10) || 0);
+  const includeBody = opts.include_body === true || opts.include_body === "true";
+
+  const { where, binds, qTrim, orderBy, rankBinds, matchSelect } = buildRowsFilterSql(databaseId, opts);
+
+  const baseSelectCols = includeBody
     ? `*`
     : `id, database_id, parent_row_id, title, icon, properties_json, '[]' as blocks_json, '' as doc_html, approval_status, created_by, position, created_at, updated_at`;
+
+  const selectBinds = qTrim ? [`%${qTrim}%`, `%${qTrim}%`] : [];
 
   const [countRes, rowsRes] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) as cnt FROM rows WHERE ${where}`).bind(...binds).first(),
     env.DB.prepare(
-      `SELECT ${selectCols} FROM rows WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
-    ).bind(...binds, limit, offset).all(),
+      `SELECT ${baseSelectCols}${matchSelect} FROM rows WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+    ).bind(...selectBinds, ...binds, ...rankBinds, limit, offset).all(),
   ]);
 
   const total = Number(countRes?.cnt || 0);
-  const rows = await enrichRows(env, requestUrl, rowsRes.results || []);
+  const rows = await enrichRows(env, requestUrl, rowsRes.results || [], databaseId);
   const hasMore = offset + rows.length < total;
   return {
     rows,
@@ -1248,6 +1297,82 @@ async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
     offset,
     has_more: hasMore,
     next_offset: hasMore ? offset + rows.length : null,
+  };
+}
+
+async function groupDatabaseRowsDomain(env, requestUrl, databaseId, groupByCol, opts = {}) {
+  const col = String(groupByCol || "").trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(col)) {
+    throw { status: 400, message: "Invalid group_by column identifier" };
+  }
+  const requestedPerGroup = Math.min(100, Math.max(1, parseInt(opts.per_group_limit ?? 25, 10) || 25));
+  const { where, binds, qTrim, orderBy, rankBinds, matchSelect } = buildRowsFilterSql(databaseId, opts);
+
+  const grpExpr = `COALESCE(CAST(json_extract(properties_json, '$."${col}"') AS TEXT), '')`;
+
+  // 1. True per-group counts across the entire table (respecting active filters/search)
+  const countsRes = await env.DB.prepare(
+    `SELECT ${grpExpr} as grp, COUNT(*) as cnt FROM rows WHERE ${where} GROUP BY grp`
+  ).bind(...binds).all();
+
+  const countRows = countsRes.results || [];
+  let grandTotal = 0;
+  const countsMap = new Map();
+  for (const r of countRows) {
+    const key = String(r.grp ?? "");
+    const cnt = Number(r.cnt || 0);
+    countsMap.set(key, cnt);
+    grandTotal += cnt;
+  }
+
+  // Cap initial rows per group slightly when there are dozens of columns (e.g. 92 problem areas)
+  const effectivePerGroup = countRows.length > 30 ? Math.min(requestedPerGroup, 10) : requestedPerGroup;
+
+  const baseSelectCols = `id, database_id, parent_row_id, title, icon, properties_json, '[]' as blocks_json, '' as doc_html, approval_status, created_by, position, created_at, updated_at`;
+  const selectBinds = qTrim ? [`%${qTrim}%`, `%${qTrim}%`] : [];
+
+  // 2. Top N rows per group via SQLite window function
+  const rankedRes = await env.DB.prepare(
+    `WITH ranked AS (
+       SELECT ${baseSelectCols}${matchSelect},
+              ${grpExpr} as __grp,
+              ROW_NUMBER() OVER (PARTITION BY ${grpExpr} ORDER BY ${orderBy}) as __rn
+       FROM rows
+       WHERE ${where}
+     )
+     SELECT * FROM ranked WHERE __rn <= ? ORDER BY __grp, __rn`
+  ).bind(...selectBinds, ...rankBinds, ...binds, effectivePerGroup).all();
+
+  const rawRows = rankedRes.results || [];
+  const hydrated = await enrichRows(env, requestUrl, rawRows, databaseId);
+
+  const groups = {};
+  for (const [grpKey, cnt] of countsMap.entries()) {
+    groups[grpKey] = {
+      total: cnt,
+      rows: [],
+      has_more: cnt > 0,
+      next_offset: 0,
+    };
+  }
+  for (let i = 0; i < rawRows.length; i++) {
+    const grpKey = String(rawRows[i].__grp ?? "");
+    if (!groups[grpKey]) {
+      groups[grpKey] = { total: 0, rows: [], has_more: false, next_offset: null };
+    }
+    groups[grpKey].rows.push(hydrated[i]);
+  }
+  for (const grpKey of Object.keys(groups)) {
+    const g = groups[grpKey];
+    g.has_more = g.rows.length < g.total;
+    g.next_offset = g.has_more ? g.rows.length : null;
+  }
+
+  return {
+    group_by: col,
+    total: grandTotal,
+    per_group_limit: effectivePerGroup,
+    groups,
   };
 }
 
@@ -2130,18 +2255,25 @@ export default {
 
         const agentTableRows = path.match(/^\/api\/agent\/tables\/([^/]+)\/rows$/);
         if (agentTableRows && method === "GET") {
-          const result = await queryDatabaseRowsDomain(env, request.url, agentTableRows[1], {
+          const groupBy = url.searchParams.get("group_by");
+          const queryOpts = {
             limit: url.searchParams.get("limit") || 100,
             offset: url.searchParams.get("offset") || 0,
+            per_group_limit: url.searchParams.get("per_group_limit") || 25,
             status: url.searchParams.get("status") || undefined,
             filter_col: url.searchParams.get("filter_col") || undefined,
             filter_val: url.searchParams.get("filter_val") || undefined,
+            filter_col2: url.searchParams.get("filter_col2") || undefined,
+            filter_val2: url.searchParams.get("filter_val2") || undefined,
             approval_status: url.searchParams.get("approval_status") || undefined,
             q: url.searchParams.get("q") || undefined,
             sort: url.searchParams.get("sort") || undefined,
             include_subpages: url.searchParams.get("include_subpages") === "true",
             include_body: url.searchParams.get("include_body") === "true",
-          });
+          };
+          const result = groupBy
+            ? await groupDatabaseRowsDomain(env, request.url, agentTableRows[1], groupBy, queryOpts)
+            : await queryDatabaseRowsDomain(env, request.url, agentTableRows[1], queryOpts);
           return jsonResponse(request, result);
         }
         if (agentTableRows && method === "POST") {
@@ -2500,17 +2632,24 @@ export default {
       // ── Rows & Pages ──
       const dbRowsMatch = path.match(/^\/api\/databases\/([^/]+)\/rows$/);
       if (dbRowsMatch && method === "GET") {
-        const result = await queryDatabaseRowsDomain(env, request.url, dbRowsMatch[1], {
+        const groupBy = url.searchParams.get("group_by");
+        const queryOpts = {
           limit: url.searchParams.get("limit") || 100,
           offset: url.searchParams.get("offset") || 0,
+          per_group_limit: url.searchParams.get("per_group_limit") || 25,
           q: url.searchParams.get("q") || undefined,
           status: url.searchParams.get("status") || undefined,
           filter_col: url.searchParams.get("filter_col") || undefined,
           filter_val: url.searchParams.get("filter_val") || undefined,
+          filter_col2: url.searchParams.get("filter_col2") || undefined,
+          filter_val2: url.searchParams.get("filter_val2") || undefined,
           sort: url.searchParams.get("sort") || undefined,
           include_subpages: url.searchParams.get("include_subpages") === "true",
           include_body: url.searchParams.get("include_body") === "true",
-        });
+        };
+        const result = groupBy
+          ? await groupDatabaseRowsDomain(env, request.url, dbRowsMatch[1], groupBy, queryOpts)
+          : await queryDatabaseRowsDomain(env, request.url, dbRowsMatch[1], queryOpts);
         return jsonResponse(request, result);
       }
 

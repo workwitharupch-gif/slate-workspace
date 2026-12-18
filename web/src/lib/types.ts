@@ -118,6 +118,7 @@ export interface RowItem {
   updated_at: string;
   attachments: Attachment[];
   comments_count?: number;
+  match_source?: "title" | "property" | "body";
   comments?: CommentItem[];
   subpages?: SubpageRef[];
   linked_docs?: Record<string, SubpageRef & { database_id?: string }>;
