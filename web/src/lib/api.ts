@@ -116,8 +116,36 @@ export const api = {
     }),
 
   // Rows
-  listRows: (databaseId: string) =>
-    request<{ rows: RowItem[] }>(`/api/databases/${databaseId}/rows`),
+  listRows: (
+    databaseId: string,
+    opts: {
+      limit?: number;
+      offset?: number;
+      q?: string;
+      filter_col?: string;
+      filter_val?: string;
+      sort?: "position" | "title_asc" | "title_desc" | "updated_desc";
+    } = {}
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.offset !== undefined && opts.offset > 0) params.set("offset", String(opts.offset));
+    if (opts.q?.trim()) params.set("q", opts.q.trim());
+    if (opts.filter_col && opts.filter_val) {
+      params.set("filter_col", opts.filter_col);
+      params.set("filter_val", opts.filter_val);
+    }
+    if (opts.sort && opts.sort !== "position") params.set("sort", opts.sort);
+    const qs = params.toString();
+    return request<{
+      rows: RowItem[];
+      total: number;
+      limit: number;
+      offset: number;
+      has_more: boolean;
+      next_offset: number | null;
+    }>(`/api/databases/${databaseId}/rows${qs ? `?${qs}` : ""}`);
+  },
   createRow: (
     databaseId: string,
     payload: Partial<{

@@ -276,7 +276,7 @@ export function TableView({
         className="hidden"
       />
 
-      <div className="min-w-[820px] border border-[#E8E8E5] rounded-xl bg-white">
+      <div className="w-max min-w-full border border-[#E8E8E5] rounded-xl bg-white">
         <table className="w-full border-collapse text-left">
           <thead>
             <tr className="bg-[#FAFAF9] border-b border-[#E8E8E5] text-[12px] font-medium text-[#787774]">

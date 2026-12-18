@@ -151,6 +151,16 @@ export function McpAgentsView({ databases }: { databases: Database[] }) {
     }
   }
 
+  const restBatchSnippet = `curl -X POST ${restUrl}/tables/${activeDb?.id || "TABLE_ID"}/rows/batch \\
+  -H "Authorization: Bearer ${displayKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '${JSON.stringify({
+    rows: [
+      { title: "Row 1", properties: sampleProps, markdown: "## Notes\\nItem 1" },
+      { title: "Row 2", properties: sampleProps, markdown: "## Notes\\nItem 2" },
+    ],
+  })}'`;
+
   const restCreateSnippet = `curl -X POST ${restUrl}/tables/${activeDb?.id || "TABLE_ID"}/rows \\
   -H "Authorization: Bearer ${displayKey}" \\
   -H "Content-Type: application/json" \\
@@ -477,7 +487,22 @@ export function McpAgentsView({ databases }: { databases: Database[] }) {
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[12.5px] font-medium text-[#55544F]">
-                  <span>Upload a video, audio, or image file directly to a row:</span>
+                  <span>Bulk-insert up to 100 rows in one call:</span>
+                  <button
+                    onClick={() => copyText("rest-batch", restBatchSnippet)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#F7F7F5] border border-[#E2E2DE] rounded text-[11.5px] text-[#1F1F1D] cursor-pointer"
+                  >
+                    {copiedId === "rest-batch" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <pre className="bg-[#FAFAF9] border border-[#E8E8E5] rounded-xl p-3.5 text-[12px] font-mono text-[#1F1F1D] overflow-x-auto">
+                  {restBatchSnippet}
+                </pre>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[12.5px] font-medium text-[#55544F]">
+                  <span>Upload a video, audio, or image file directly to a row (supports multipart/form-data or raw binary):</span>
                   <button
                     onClick={() => copyText("rest-upload", restUploadSnippet)}
                     className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#F7F7F5] border border-[#E2E2DE] rounded text-[11.5px] text-[#1F1F1D] cursor-pointer"

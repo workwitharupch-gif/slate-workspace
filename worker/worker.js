@@ -3,6 +3,13 @@
 const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks (fits safely under KV 25 MiB limit & enables streaming Range reads)
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 const MEDIA_SIG_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+const D1_IN_CHUNK = 80; // Safely below Cloudflare D1's 100 bound SQL parameter cap
+
+function chunkArray(arr, size = D1_IN_CHUNK) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
 
 // ─── Crypto & Helpers ────────────────────────────────────────────────────────
 
@@ -431,25 +438,35 @@ function collectLinkedDocIds(props = {}) {
 async function resolveLinkedDocsMap(env, docIds) {
   const unique = Array.from(new Set(docIds));
   if (!unique.length) return {};
-  const placeholders = unique.map(() => "?").join(",");
-  const res = await env.DB.prepare(
-    `SELECT id, database_id, title, icon, approval_status, updated_at FROM rows WHERE id IN (${placeholders})`
-  ).bind(...unique).all();
   const map = {};
-  for (const r of res.results || []) map[r.id] = r;
+  for (const batch of chunkArray(unique, D1_IN_CHUNK)) {
+    const placeholders = batch.map(() => "?").join(",");
+    const res = await env.DB.prepare(
+      `SELECT id, database_id, title, icon, approval_status, updated_at FROM rows WHERE id IN (${placeholders})`
+    ).bind(...batch).all();
+    for (const r of res.results || []) map[r.id] = r;
+  }
   return map;
 }
 
 async function enrichRows(env, requestUrl, rows) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
-  const placeholders = ids.map(() => "?").join(",");
-  const attRes = await env.DB.prepare(
-    `SELECT * FROM attachments WHERE row_id IN (${placeholders}) ORDER BY created_at ASC`
-  ).bind(...ids).all();
-  const cmtRes = await env.DB.prepare(
-    `SELECT row_id, COUNT(*) as cnt FROM comments WHERE row_id IN (${placeholders}) GROUP BY row_id`
-  ).bind(...ids).all();
+  const attRows = [];
+  const cmtRows = [];
+  for (const batch of chunkArray(ids, D1_IN_CHUNK)) {
+    const placeholders = batch.map(() => "?").join(",");
+    const [attRes, cmtRes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT * FROM attachments WHERE row_id IN (${placeholders}) ORDER BY created_at ASC`
+      ).bind(...batch).all(),
+      env.DB.prepare(
+        `SELECT row_id, COUNT(*) as cnt FROM comments WHERE row_id IN (${placeholders}) GROUP BY row_id`
+      ).bind(...batch).all(),
+    ]);
+    if (attRes.results?.length) attRows.push(...attRes.results);
+    if (cmtRes.results?.length) cmtRows.push(...cmtRes.results);
+  }
 
   const allLinkedIds = [];
   for (const r of rows) {
@@ -458,13 +475,13 @@ async function enrichRows(env, requestUrl, rows) {
   const linkedMap = await resolveLinkedDocsMap(env, allLinkedIds);
 
   const attMap = new Map();
-  for (const att of attRes.results || []) {
+  for (const att of attRows) {
     const serialized = await serializeAttachment(env, requestUrl, att);
     if (!attMap.has(att.row_id)) attMap.set(att.row_id, []);
     attMap.get(att.row_id).push(serialized);
   }
   const cmtMap = new Map();
-  for (const c of cmtRes.results || []) {
+  for (const c of cmtRows) {
     cmtMap.set(c.row_id, Number(c.cnt));
   }
   return rows.map((r) => ({
@@ -914,46 +931,548 @@ async function reviewRowDomain(env, requestUrl, rowId, actor, decision, feedback
   return await getFullRow(env, requestUrl, rowId);
 }
 
+const VALID_COLUMN_TYPES = new Set([
+  "text",
+  "number",
+  "select",
+  "multi_select",
+  "person",
+  "url",
+  "date",
+  "checkbox",
+  "media",
+  "doc",
+]);
+
+const COLUMN_TYPE_ALIASES = {
+  string: "text",
+  long_text: "text",
+  rich_text: "text",
+  textarea: "text",
+  markdown: "text",
+  email: "text",
+  phone: "text",
+  int: "number",
+  integer: "number",
+  float: "number",
+  decimal: "number",
+  currency: "number",
+  percent: "number",
+  dropdown: "select",
+  status: "select",
+  single_select: "select",
+  enum: "select",
+  category: "select",
+  multiselect: "multi_select",
+  tags: "multi_select",
+  labels: "multi_select",
+  user: "person",
+  assignee: "person",
+  owner: "person",
+  people: "person",
+  agent: "person",
+  link: "url",
+  uri: "url",
+  website: "url",
+  href: "url",
+  datetime: "date",
+  timestamp: "date",
+  bool: "checkbox",
+  boolean: "checkbox",
+  toggle: "checkbox",
+  file: "media",
+  files: "media",
+  attachment: "media",
+  attachments: "media",
+  video: "media",
+  image: "media",
+  audio: "media",
+  page: "doc",
+  pages: "doc",
+  document: "doc",
+  documents: "doc",
+  docs: "doc",
+  script: "doc",
+  relation: "doc",
+};
+
+const PILL_PALETTE = ["gray", "blue", "green", "amber", "purple", "red"];
+
+function slugifyColumnId(raw, fallbackIdx = 0) {
+  const s = String(raw || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return s || `col_${fallbackIdx + 1}`;
+}
+
+function normalizeColumns(rawColumns) {
+  if (rawColumns === undefined || rawColumns === null) return null;
+  let parsed = rawColumns;
+  if (typeof rawColumns === "string") {
+    try {
+      parsed = JSON.parse(rawColumns);
+    } catch {
+      throw {
+        status: 400,
+        message: "Invalid columns JSON string. Expected an array of column objects: [{ id, name, type, options? }].",
+      };
+    }
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw {
+      status: 400,
+      message: "Invalid columns: expected a non-empty array of column definitions [{ id, name, type, options? }].",
+    };
+  }
+  const usedIds = new Set();
+  return parsed.map((rawCol, idx) => {
+    const col = typeof rawCol === "string" ? { name: rawCol, type: "text" } : rawCol;
+    if (!col || typeof col !== "object") {
+      throw { status: 400, message: `Invalid column definition at index ${idx}` };
+    }
+    const name = String(col.name || col.label || col.title || col.id || `Column ${idx + 1}`).trim();
+    let id = slugifyColumnId(col.id || name, idx);
+    while (usedIds.has(id)) id = `${id}_${idx + 1}`;
+    usedIds.add(id);
+
+    const rawType = String(col.type || "text").toLowerCase().trim();
+    const type = VALID_COLUMN_TYPES.has(rawType)
+      ? rawType
+      : COLUMN_TYPE_ALIASES[rawType] || "text";
+
+    const normalized = { id, name, type };
+    if (Array.isArray(col.options)) {
+      normalized.options = col.options
+        .map((opt, oi) => {
+          if (typeof opt === "string") {
+            const label = opt.trim();
+            return label ? { label, color: PILL_PALETTE[oi % PILL_PALETTE.length] } : null;
+          }
+          if (opt && typeof opt === "object") {
+            const label = String(opt.label || opt.name || opt.value || "").trim();
+            if (!label) return null;
+            const color = PILL_PALETTE.includes(String(opt.color || "").toLowerCase())
+              ? String(opt.color).toLowerCase()
+              : PILL_PALETTE[oi % PILL_PALETTE.length];
+            return { label, color };
+          }
+          return null;
+        })
+        .filter(Boolean);
+    }
+    return normalized;
+  });
+}
+
+function normalizeViews(rawViews, cols = []) {
+  if (rawViews === undefined || rawViews === null) return null;
+  let parsed = rawViews;
+  if (typeof rawViews === "string") {
+    try {
+      parsed = JSON.parse(rawViews);
+    } catch {
+      throw { status: 400, message: "Invalid views JSON string. Expected an array of view definitions." };
+    }
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw { status: 400, message: "Invalid views: expected a non-empty array of view definitions." };
+  }
+  const validTypes = new Set(["table", "board", "list", "gallery"]);
+  const firstSelect = cols.find((c) => c.type === "select")?.id;
+  return parsed.map((v, idx) => {
+    const type = validTypes.has(String(v?.type || "").toLowerCase())
+      ? String(v.type).toLowerCase()
+      : "table";
+    const name = String(v?.name || v?.title || (type[0].toUpperCase() + type.slice(1))).trim();
+    const out = {
+      id: String(v?.id || `v_${slugifyColumnId(name, idx)}`),
+      name,
+      type,
+    };
+    if (type === "board") {
+      out.groupBy = v?.groupBy || v?.group_by || firstSelect || "status";
+    }
+    if (v?.filterStatus || v?.filter_status) {
+      out.filterStatus = String(v.filterStatus || v.filter_status);
+    }
+    return out;
+  });
+}
+
+async function createTableDomain(env, body) {
+  const id = makeId("db");
+  const cols = normalizeColumns(body.columns) || defaultColumnsForTemplate(body.template || "content");
+  const views = normalizeViews(body.views, cols) || defaultViews();
+  const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(position), -1) as p FROM databases`).first();
+  await env.DB.prepare(
+    `INSERT INTO databases (id, title, icon, description, columns_json, views_json, position)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).bind(
+    id,
+    String(body.title || "Untitled Table").trim() || "Untitled Table",
+    body.icon || "table",
+    String(body.description || ""),
+    JSON.stringify(cols),
+    JSON.stringify(views),
+    Number(maxPos?.p ?? -1) + 1
+  ).run();
+  const created = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
+  return serializeDatabase(created);
+}
+
+async function updateTableDomain(env, databaseId, body) {
+  const existing = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(databaseId).first();
+  if (!existing) throw { status: 404, message: "Table not found" };
+  const nextCols = body.columns !== undefined ? normalizeColumns(body.columns) : safeJsonParse(existing.columns_json, []);
+  const nextViews = body.views !== undefined ? normalizeViews(body.views, nextCols) : safeJsonParse(existing.views_json, []);
+  await env.DB.prepare(
+    `UPDATE databases SET title = ?, icon = ?, description = ?, columns_json = ?, views_json = ?, updated_at = datetime('now') WHERE id = ?`
+  ).bind(
+    body.title !== undefined ? String(body.title) : existing.title,
+    body.icon !== undefined ? String(body.icon) : existing.icon,
+    body.description !== undefined ? String(body.description) : existing.description,
+    JSON.stringify(nextCols),
+    JSON.stringify(nextViews),
+    databaseId
+  ).run();
+  const updated = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(databaseId).first();
+  return serializeDatabase(updated);
+}
+
+async function deleteTableDomain(env, databaseId) {
+  if (databaseId === "db_workspace_docs") {
+    throw { status: 400, message: "Cannot delete the built-in Docs & Notes system table" };
+  }
+  const existing = await env.DB.prepare(`SELECT id, title FROM databases WHERE id = ?`).bind(databaseId).first();
+  if (!existing) throw { status: 404, message: "Table not found" };
+  const atts = await env.DB.prepare(
+    `SELECT a.* FROM attachments a JOIN rows r ON r.id = a.row_id WHERE r.database_id = ?`
+  ).bind(databaseId).all();
+  for (const a of atts.results || []) await deleteStoredFile(env, a);
+  await env.DB.prepare(`DELETE FROM rows WHERE database_id = ?`).bind(databaseId).run();
+  await env.DB.prepare(`DELETE FROM databases WHERE id = ?`).bind(databaseId).run();
+  return { ok: true, deleted_id: databaseId, title: existing.title };
+}
+
+async function deleteRowDomain(env, rowId) {
+  const existing = await env.DB.prepare(`SELECT id, title FROM rows WHERE id = ?`).bind(rowId).first();
+  if (!existing) throw { status: 404, message: "Row not found" };
+  const atts = await env.DB.prepare(`SELECT * FROM attachments WHERE row_id = ?`).bind(rowId).all();
+  for (const a of atts.results || []) await deleteStoredFile(env, a);
+  await env.DB.prepare(`DELETE FROM rows WHERE id = ?`).bind(rowId).run();
+  return { ok: true, deleted_id: rowId, title: existing.title };
+}
+
+async function deleteRowsBatchDomain(env, rowIds) {
+  if (!Array.isArray(rowIds) || rowIds.length === 0) {
+    throw { status: 400, message: "row_ids must be a non-empty array of row IDs" };
+  }
+  if (rowIds.length > 100) {
+    throw { status: 400, message: "Maximum 100 row_ids per delete_rows_batch call" };
+  }
+  const uniqueIds = Array.from(new Set(rowIds.map((id) => String(id).trim()).filter(Boolean)));
+  let deletedCount = 0;
+  for (const batch of chunkArray(uniqueIds, D1_IN_CHUNK)) {
+    const placeholders = batch.map(() => "?").join(",");
+    const atts = await env.DB.prepare(
+      `SELECT * FROM attachments WHERE row_id IN (${placeholders})`
+    ).bind(...batch).all();
+    for (const a of atts.results || []) await deleteStoredFile(env, a);
+    const delRes = await env.DB.prepare(
+      `DELETE FROM rows WHERE id IN (${placeholders})`
+    ).bind(...batch).run();
+    deletedCount += Number(delRes.meta?.changes || 0);
+  }
+  return { ok: true, deleted_count: deletedCount, requested_ids: uniqueIds };
+}
+
+async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
+  const limit = Math.min(500, Math.max(1, parseInt(opts.limit ?? 100, 10) || 100));
+  const offset = Math.max(0, parseInt(opts.offset ?? 0, 10) || 0);
+  const includeSub = opts.include_subpages === true || opts.include_subpages === "true";
+  const includeBody = opts.include_body === true || opts.include_body === "true";
+
+  let where = `database_id = ?`;
+  const binds = [databaseId];
+
+  if (!includeSub) {
+    where += ` AND parent_row_id IS NULL`;
+  }
+  if (opts.approval_status) {
+    where += ` AND approval_status = ?`;
+    binds.push(String(opts.approval_status));
+  }
+  if (opts.status) {
+    where += ` AND LOWER(COALESCE(CAST(json_extract(properties_json, '$.status') AS TEXT), '')) = LOWER(?)`;
+    binds.push(String(opts.status));
+  }
+  if (opts.filter_col && opts.filter_val !== undefined && opts.filter_val !== "") {
+    const col = String(opts.filter_col).trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(col)) {
+      throw { status: 400, message: "Invalid filter_col identifier" };
+    }
+    where += ` AND LOWER(COALESCE(CAST(json_extract(properties_json, '$."${col}"') AS TEXT), '')) = LOWER(?)`;
+    binds.push(String(opts.filter_val));
+  }
+  if (opts.q && String(opts.q).trim()) {
+    const pattern = `%${String(opts.q).trim()}%`;
+    where += ` AND (title LIKE ? OR properties_json LIKE ? OR doc_html LIKE ? OR blocks_json LIKE ?)`;
+    binds.push(pattern, pattern, pattern, pattern);
+  }
+
+  let orderBy = `position ASC, updated_at DESC`;
+  if (opts.sort === "title_asc") orderBy = `title COLLATE NOCASE ASC, position ASC`;
+  else if (opts.sort === "title_desc") orderBy = `title COLLATE NOCASE DESC, position ASC`;
+  else if (opts.sort === "updated_desc") orderBy = `updated_at DESC, position ASC`;
+
+  const selectCols = includeBody
+    ? `*`
+    : `id, database_id, parent_row_id, title, icon, properties_json, '[]' as blocks_json, '' as doc_html, approval_status, created_by, position, created_at, updated_at`;
+
+  const [countRes, rowsRes] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) as cnt FROM rows WHERE ${where}`).bind(...binds).first(),
+    env.DB.prepare(
+      `SELECT ${selectCols} FROM rows WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+    ).bind(...binds, limit, offset).all(),
+  ]);
+
+  const total = Number(countRes?.cnt || 0);
+  const rows = await enrichRows(env, requestUrl, rowsRes.results || []);
+  const hasMore = offset + rows.length < total;
+  return {
+    rows,
+    total,
+    limit,
+    offset,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + rows.length : null,
+  };
+}
+
+async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, returnFullRows = false) {
+  const db = await env.DB.prepare(`SELECT id FROM databases WHERE id = ?`).bind(databaseId).first();
+  if (!db) throw { status: 404, message: "Table not found" };
+  if (!Array.isArray(items) || items.length === 0) {
+    throw { status: 400, message: "rows must be a non-empty array of row objects" };
+  }
+  if (items.length > 100) {
+    throw { status: 400, message: "Maximum 100 rows per batch call. Split larger imports into chunks of 50-100 rows." };
+  }
+
+  const maxPosRes = await env.DB.prepare(
+    `SELECT COALESCE(MAX(position), -1) as p FROM rows WHERE database_id = ?`
+  ).bind(databaseId).first();
+  let nextPos = Number(maxPosRes?.p ?? -1) + 1;
+
+  const stmts = [];
+  const summary = [];
+
+  for (const body of items) {
+    if (!body || typeof body !== "object") continue;
+    const id = makeId("row");
+    const title = (String(body.title || "Untitled")).trim() || "Untitled";
+    const icon = body.icon || "file-text";
+    const parentRowId = body.parent_row_id || null;
+    const props = { ...(body.properties || {}) };
+    if (!props.owner) props.owner = actor.name;
+
+    let approvalStatus = body.approval_status || "none";
+    if (body.submit_for_approval) {
+      approvalStatus = "needs_approval";
+      props.status = "Needs Approval";
+    } else if (props.status === "Needs Approval") {
+      approvalStatus = "needs_approval";
+    } else if (props.status === "Approved") {
+      approvalStatus = "approved";
+    }
+
+    let blocks = Array.isArray(body.blocks) ? body.blocks : [];
+    if (!blocks.length && typeof body.markdown === "string") {
+      blocks = markdownToBlocks(body.markdown);
+    }
+    if (!blocks.length && typeof body.script === "string") {
+      blocks = markdownToBlocks(body.script);
+    }
+    const docHtml =
+      typeof body.doc_html === "string" && body.doc_html.trim()
+        ? body.doc_html
+        : typeof body.html === "string" && body.html.trim()
+        ? body.html
+        : blocksToHtml(blocks);
+
+    const pos = nextPos++;
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO rows (id, database_id, parent_row_id, title, icon, properties_json, blocks_json, doc_html, approval_status, created_by, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        databaseId,
+        parentRowId,
+        title,
+        icon,
+        JSON.stringify(props),
+        JSON.stringify(blocks),
+        docHtml,
+        approvalStatus,
+        actor.name,
+        pos
+      )
+    );
+
+    if (body.media_url) {
+      const attId = makeId("att");
+      const filename = body.media_filename || body.media_url.split("/").pop()?.split("?")[0] || "Attached Media";
+      const mediaType = body.media_type || inferMediaType("", filename);
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO attachments (id, row_id, filename, mime_type, media_type, size_bytes, storage_backend, storage_key, external_url, uploaded_by)
+           VALUES (?, ?, ?, ?, ?, 0, 'external', '', ?, ?)`
+        ).bind(attId, id, filename, "application/octet-stream", mediaType, body.media_url, actor.name)
+      );
+    }
+
+    if (body.submit_for_approval || body.note) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO comments (id, row_id, author_name, author_type, action, body)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).bind(
+          makeId("cmt"),
+          id,
+          actor.name,
+          actor.kind === "agent" ? "agent" : "human",
+          body.submit_for_approval ? "submitted" : "comment",
+          body.note || `${actor.name} created this page and submitted it for approval.`
+        )
+      );
+    }
+
+    summary.push({ id, title, position: pos, approval_status: approvalStatus });
+  }
+
+  if (stmts.length > 0) {
+    await env.DB.batch(stmts);
+  }
+
+  const rowIds = summary.map((s) => s.id);
+  if (returnFullRows && rowIds.length > 0) {
+    const fullRows = [];
+    for (const batch of chunkArray(rowIds, D1_IN_CHUNK)) {
+      const placeholders = batch.map(() => "?").join(",");
+      const res = await env.DB.prepare(`SELECT * FROM rows WHERE id IN (${placeholders})`).bind(...batch).all();
+      fullRows.push(...(await enrichRows(env, requestUrl, res.results || [])));
+    }
+    return { database_id: databaseId, inserted_count: summary.length, row_ids: rowIds, rows: fullRows };
+  }
+
+  return { database_id: databaseId, inserted_count: summary.length, row_ids: rowIds, rows: summary };
+}
+
 // ─── Streamable HTTP MCP Server (/api/mcp) ───────────────────────────────────
 
 const MCP_TOOLS = [
   {
     name: "list_tables",
-    description: "List all Notion-style databases/tables in the Slate workspace along with their column definitions, views, and IDs.",
+    description: "List all Notion-style databases/tables in the Slate workspace along with their column definitions, views, row counts, and IDs.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "create_table",
-    description: "Create a new custom Notion-style table/database with custom columns, select/status stages, and views.",
+    description: "Create a new custom Notion-style table/database with custom columns, select/status stages, and views. Supported column types: text, number, select, multi_select, person, url, date, checkbox, media, doc.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Table title" },
         description: { type: "string", description: "Optional subtitle" },
         icon: { type: "string", description: "Icon name (table, film, file-text, lightbulb, bot, video, sparkles, folder)" },
-        columns: { type: "array", description: "Optional custom ColumnDef array [{ id, name, type, options? }]" },
-        views: { type: "array", description: "Optional custom ViewDef array [{ id, name, type, groupBy? }]" },
+        columns: {
+          type: "array",
+          description: "Custom column definitions. Each item needs name and type (id is auto-generated if omitted). Select/multi_select options can be strings or { label, color } objects.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Machine-safe slug (e.g. 'platform', 'severity')" },
+              name: { type: "string", description: "Display header name" },
+              type: { type: "string", description: "text | number | select | multi_select | person | url | date | checkbox | media | doc" },
+              options: {
+                type: "array",
+                description: "For select / multi_select columns: array of strings or { label, color } objects (colors: gray, blue, green, amber, purple, red)",
+              },
+            },
+            required: ["name", "type"],
+          },
+        },
+        views: {
+          type: "array",
+          description: "Optional custom saved views (table, board, list, gallery).",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              name: { type: "string" },
+              type: { type: "string", description: "table | board | list | gallery" },
+              groupBy: { type: "string", description: "Column ID to group by for board views" },
+            },
+          },
+        },
       },
       required: ["title"],
     },
   },
   {
+    name: "update_table",
+    description: "Update an existing table's title, description, icon, columns, or saved views.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        database_id: { type: "string", description: "Target table ID" },
+        title: { type: "string" },
+        description: { type: "string" },
+        icon: { type: "string" },
+        columns: { type: "array", description: "Replacement column definitions array" },
+        views: { type: "array", description: "Replacement views array" },
+      },
+      required: ["database_id"],
+    },
+  },
+  {
+    name: "delete_table",
+    description: "Permanently delete a table/database along with all its rows and attached media.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        database_id: { type: "string", description: "Table ID to delete" },
+      },
+      required: ["database_id"],
+    },
+  },
+  {
     name: "query_rows",
-    description: "List or search rows in a table. Filter optionally by status, approval_status ('needs_approval', 'approved', 'changes_requested'), or keyword q.",
+    description: "Paginated query/search over rows in a table. Returns { rows, total, limit, offset, has_more, next_offset }. Use limit (up to 200) and offset to page through large tables.",
     inputSchema: {
       type: "object",
       properties: {
         database_id: { type: "string", description: "Target table ID from list_tables" },
-        status: { type: "string", description: "Optional status filter (e.g. 'Idea', 'In Production', 'Needs Approval')" },
+        limit: { type: "integer", description: "Max rows per page (default 50, max 200)" },
+        offset: { type: "integer", description: "Pagination offset (default 0)" },
+        status: { type: "string", description: "Optional status column filter" },
+        filter_col: { type: "string", description: "Optional property column ID to filter by (e.g. 'platform', 'severity')" },
+        filter_val: { type: "string", description: "Exact value to match for filter_col (case-insensitive)" },
         approval_status: { type: "string", description: "Optional approval filter: needs_approval | approved | changes_requested" },
-        q: { type: "string", description: "Optional keyword search on title" },
+        q: { type: "string", description: "Optional keyword search across title, properties, and page body" },
+        sort: { type: "string", description: "position | title_asc | title_desc | updated_desc" },
+        include_subpages: { type: "boolean", description: "Include nested sub-pages (default false)" },
+        include_body: { type: "boolean", description: "Include full blocks & doc_html in results (default false for fast scanning; use get_row_page for full page content)" },
       },
       required: ["database_id"],
     },
   },
   {
     name: "get_row_page",
-    description: "Read a row as a full page including properties, script/content blocks, attached media URLs, sub-pages, and human review comments.",
+    description: "Read a row as a full page including properties, script/content blocks, doc_html, attached media URLs, sub-pages, and human review comments.",
     inputSchema: {
       type: "object",
       properties: {
@@ -964,7 +1483,7 @@ const MCP_TOOLS = [
   },
   {
     name: "create_row_page",
-    description: "Create a new row/page inside a table with properties, markdown script/notes, optional media link, and optional submit_for_approval flag.",
+    description: "Create a single new row/page inside a table with properties, markdown script/notes, optional media link, and optional submit_for_approval flag. For importing many rows, prefer create_rows_batch.",
     inputSchema: {
       type: "object",
       properties: {
@@ -972,6 +1491,7 @@ const MCP_TOOLS = [
         title: { type: "string", description: "Page/row title" },
         properties: { type: "object", description: "Key-value column properties (e.g. { status, format, link, owner })" },
         markdown: { type: "string", description: "Script or page content in Markdown (# headings, - bullets, - [ ] todos, > callouts)" },
+        doc_html: { type: "string", description: "Optional HTML content instead of Markdown" },
         parent_row_id: { type: "string", description: "Optional parent row ID to attach this as a nested sub-page" },
         media_url: { type: "string", description: "Optional external video/audio/image URL to attach" },
         media_filename: { type: "string", description: "Optional display filename for attached media" },
@@ -979,6 +1499,38 @@ const MCP_TOOLS = [
         note: { type: "string", description: "Optional agent note shown in the activity feed" },
       },
       required: ["database_id", "title"],
+    },
+  },
+  {
+    name: "create_rows_batch",
+    description: "Bulk-insert up to 100 rows into a table in a single atomic D1 batch call. Use this for fast imports of large datasets (e.g. 50-100 rows per call).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        database_id: { type: "string", description: "Target table ID" },
+        rows: {
+          type: "array",
+          description: "Array of 1 to 100 row objects to insert",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Page/row title" },
+              icon: { type: "string" },
+              properties: { type: "object", description: "Key-value column properties" },
+              markdown: { type: "string", description: "Optional Markdown body" },
+              doc_html: { type: "string", description: "Optional HTML body" },
+              parent_row_id: { type: "string" },
+              media_url: { type: "string" },
+              media_filename: { type: "string" },
+              submit_for_approval: { type: "boolean" },
+              note: { type: "string" },
+            },
+            required: ["title"],
+          },
+        },
+        return_full_rows: { type: "boolean", description: "If true, returns full serialized rows instead of compact { id, title, position } summaries (default false)" },
+      },
+      required: ["database_id", "rows"],
     },
   },
   {
@@ -991,6 +1543,7 @@ const MCP_TOOLS = [
         title: { type: "string" },
         properties: { type: "object" },
         markdown: { type: "string", description: "Replaces the page body blocks from Markdown" },
+        doc_html: { type: "string", description: "Replaces the page body HTML" },
         submit_for_approval: { type: "boolean" },
         note: { type: "string" },
       },
@@ -998,8 +1551,34 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "delete_row",
+    description: "Permanently delete a single row/page and its attached media.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        row_id: { type: "string", description: "Row ID to delete" },
+      },
+      required: ["row_id"],
+    },
+  },
+  {
+    name: "delete_rows_batch",
+    description: "Permanently delete up to 100 rows by ID in a single call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        row_ids: {
+          type: "array",
+          description: "Array of 1 to 100 row IDs to delete",
+          items: { type: "string" },
+        },
+      },
+      required: ["row_ids"],
+    },
+  },
+  {
     name: "attach_media_url",
-    description: "Attach a video, audio, image, or link URL to a row page. For uploading local binary files, use POST /api/agent/rows/:row_id/upload with your Bearer key.",
+    description: "Attach a video, audio, image, or link URL to a row page. For uploading local binary files, use POST /api/agent/rows/:row_id/upload with your Bearer key (supports multipart/form-data, raw binary, or JSON base64).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1051,8 +1630,13 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
   const perms = actor.agent?.permissions || "read_write_media";
   const writeTools = new Set([
     "create_table",
+    "update_table",
+    "delete_table",
     "create_row_page",
+    "create_rows_batch",
     "update_row_page",
+    "delete_row",
+    "delete_rows_batch",
     "attach_media_url",
     "submit_for_approval",
     "add_comment",
@@ -1060,60 +1644,38 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
   if (actor.kind === "agent" && writeTools.has(toolName) && perms === "read_only") {
     throw new Error("Permission denied: this API key is read-only.");
   }
-  if (actor.kind === "agent" && toolName === "attach_media_url" && perms === "read_write") {
-    // Allow link attachment, only restrict binary upload to read_write_media
-  }
 
   switch (toolName) {
     case "list_tables": {
       const res = await env.DB.prepare(
-        `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id) as row_count
+        `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id AND r.parent_row_id IS NULL) as row_count
          FROM databases d ORDER BY d.position ASC, d.created_at ASC`
       ).all();
       return (res.results || []).map(serializeDatabase);
     }
     case "create_table": {
-      const id = makeId("db");
-      const cols = Array.isArray(args.columns) && args.columns.length > 0
-        ? args.columns
-        : defaultColumnsForTemplate("content");
-      const views = Array.isArray(args.views) && args.views.length > 0
-        ? args.views
-        : defaultViews();
-      const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(position), -1) as p FROM databases`).first();
-      await env.DB.prepare(
-        `INSERT INTO databases (id, title, icon, description, columns_json, views_json, position)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        id,
-        String(args.title || "Untitled Table").trim(),
-        args.icon || "table",
-        String(args.description || ""),
-        JSON.stringify(cols),
-        JSON.stringify(views),
-        Number(maxPos?.p ?? -1) + 1
-      ).run();
-      const created = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
-      return serializeDatabase(created);
+      return await createTableDomain(env, args);
+    }
+    case "update_table": {
+      return await updateTableDomain(env, args.database_id, args);
+    }
+    case "delete_table": {
+      return await deleteTableDomain(env, args.database_id);
     }
     case "query_rows": {
-      let sql = `SELECT * FROM rows WHERE database_id = ?`;
-      const binds = [args.database_id];
-      if (args.approval_status) {
-        sql += ` AND approval_status = ?`;
-        binds.push(args.approval_status);
-      }
-      if (args.q) {
-        sql += ` AND title LIKE ?`;
-        binds.push(`%${args.q}%`);
-      }
-      sql += ` ORDER BY position ASC, updated_at DESC LIMIT 100`;
-      const res = await env.DB.prepare(sql).bind(...binds).all();
-      let rows = await enrichRows(env, requestUrl, res.results || []);
-      if (args.status) {
-        rows = rows.filter((r) => (r.properties?.status || "").toLowerCase() === String(args.status).toLowerCase());
-      }
-      return rows;
+      const limit = Math.min(200, Math.max(1, parseInt(args.limit ?? 50, 10) || 50));
+      return await queryDatabaseRowsDomain(env, requestUrl, args.database_id, {
+        limit,
+        offset: args.offset ?? 0,
+        status: args.status,
+        filter_col: args.filter_col,
+        filter_val: args.filter_val,
+        approval_status: args.approval_status,
+        q: args.q,
+        sort: args.sort,
+        include_subpages: args.include_subpages ?? false,
+        include_body: args.include_body ?? false,
+      });
     }
     case "get_row_page": {
       const row = await getFullRow(env, requestUrl, args.row_id);
@@ -1123,8 +1685,24 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
     case "create_row_page": {
       return await createRowDomain(env, requestUrl, args.database_id, actor, args);
     }
+    case "create_rows_batch": {
+      return await createRowsBatchDomain(
+        env,
+        requestUrl,
+        args.database_id,
+        actor,
+        args.rows,
+        Boolean(args.return_full_rows)
+      );
+    }
     case "update_row_page": {
       return await updateRowDomain(env, requestUrl, args.row_id, actor, args);
+    }
+    case "delete_row": {
+      return await deleteRowDomain(env, args.row_id);
+    }
+    case "delete_rows_batch": {
+      return await deleteRowsBatchDomain(env, args.row_ids);
     }
     case "attach_media_url": {
       const row = await env.DB.prepare(`SELECT id FROM rows WHERE id = ?`).bind(args.row_id).first();
@@ -1521,32 +2099,61 @@ export default {
 
         if (path === "/api/agent/tables" && method === "POST") {
           const body = await request.json();
-          const id = makeId("db");
-          const cols = Array.isArray(body.columns) ? body.columns : defaultColumnsForTemplate(body.template || "content");
-          const views = Array.isArray(body.views) ? body.views : defaultViews();
-          const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(position), -1) as p FROM databases`).first();
-          await env.DB.prepare(
-            `INSERT INTO databases (id, title, icon, description, columns_json, views_json, position)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`
-          ).bind(id, body.title || "Untitled Table", body.icon || "table", body.description || "", JSON.stringify(cols), JSON.stringify(views), Number(maxPos?.p ?? -1) + 1).run();
-          const created = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
-          return jsonResponse(request, { table: serializeDatabase(created) }, 201);
+          const table = await createTableDomain(env, body);
+          return jsonResponse(request, { table }, 201);
+        }
+
+        const agentTableId = path.match(/^\/api\/agent\/tables\/([^/]+)$/);
+        if (agentTableId && method === "PATCH") {
+          const body = await request.json();
+          const table = await updateTableDomain(env, agentTableId[1], body);
+          return jsonResponse(request, { table });
+        }
+        if (agentTableId && method === "DELETE") {
+          const out = await deleteTableDomain(env, agentTableId[1]);
+          return jsonResponse(request, out);
+        }
+
+        const agentTableRowsBatch = path.match(/^\/api\/agent\/tables\/([^/]+)\/rows\/batch$/);
+        if (agentTableRowsBatch && method === "POST") {
+          const body = await request.json();
+          const result = await createRowsBatchDomain(
+            env,
+            request.url,
+            agentTableRowsBatch[1],
+            actor,
+            body.rows,
+            Boolean(body.return_full_rows)
+          );
+          return jsonResponse(request, result, 201);
         }
 
         const agentTableRows = path.match(/^\/api\/agent\/tables\/([^/]+)\/rows$/);
         if (agentTableRows && method === "GET") {
-          const rows = await executeMcpTool(env, request.url, actor, "query_rows", {
-            database_id: agentTableRows[1],
+          const result = await queryDatabaseRowsDomain(env, request.url, agentTableRows[1], {
+            limit: url.searchParams.get("limit") || 100,
+            offset: url.searchParams.get("offset") || 0,
             status: url.searchParams.get("status") || undefined,
+            filter_col: url.searchParams.get("filter_col") || undefined,
+            filter_val: url.searchParams.get("filter_val") || undefined,
             approval_status: url.searchParams.get("approval_status") || undefined,
             q: url.searchParams.get("q") || undefined,
+            sort: url.searchParams.get("sort") || undefined,
+            include_subpages: url.searchParams.get("include_subpages") === "true",
+            include_body: url.searchParams.get("include_body") === "true",
           });
-          return jsonResponse(request, { rows });
+          return jsonResponse(request, result);
         }
         if (agentTableRows && method === "POST") {
           const body = await request.json();
           const row = await createRowDomain(env, request.url, agentTableRows[1], actor, body);
           return jsonResponse(request, { row }, 201);
+        }
+
+        if (path === "/api/agent/rows/delete-batch" && method === "POST") {
+          const body = await request.json();
+          const result = await deleteRowsBatchDomain(env, body.row_ids);
+          return jsonResponse(request, result);
         }
 
         const agentRowMatch = path.match(/^\/api\/agent\/rows\/([^/]+)$/);
@@ -1559,6 +2166,10 @@ export default {
           const body = await request.json();
           const row = await updateRowDomain(env, request.url, agentRowMatch[1], actor, body);
           return jsonResponse(request, { row });
+        }
+        if (agentRowMatch && method === "DELETE") {
+          const out = await deleteRowDomain(env, agentRowMatch[1]);
+          return jsonResponse(request, out);
         }
 
         const agentCommentMatch = path.match(/^\/api\/agent\/rows\/([^/]+)\/comments$/);
@@ -1870,67 +2481,37 @@ export default {
 
       if (path === "/api/databases" && method === "POST") {
         const body = await request.json();
-        const id = makeId("db");
-        const cols = Array.isArray(body.columns) ? body.columns : defaultColumnsForTemplate(body.template || "content");
-        const views = Array.isArray(body.views) ? body.views : defaultViews();
-        const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(position), -1) as p FROM databases`).first();
-        await env.DB.prepare(
-          `INSERT INTO databases (id, title, icon, description, columns_json, views_json, position)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          id,
-          String(body.title || "Untitled Table").trim(),
-          body.icon || "table",
-          String(body.description || ""),
-          JSON.stringify(cols),
-          JSON.stringify(views),
-          Number(maxPos?.p ?? -1) + 1
-        ).run();
-        const created = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
-        return jsonResponse(request, { database: serializeDatabase(created) }, 201);
+        const database = await createTableDomain(env, body);
+        return jsonResponse(request, { database }, 201);
       }
 
       const dbIdMatch = path.match(/^\/api\/databases\/([^/]+)$/);
       if (dbIdMatch && method === "PATCH") {
-        const id = dbIdMatch[1];
-        const existing = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
-        if (!existing) return errorResponse(request, "Database not found", 404);
         const body = await request.json();
-        await env.DB.prepare(
-          `UPDATE databases SET title = ?, icon = ?, description = ?, columns_json = ?, views_json = ?, updated_at = datetime('now') WHERE id = ?`
-        ).bind(
-          body.title !== undefined ? String(body.title) : existing.title,
-          body.icon !== undefined ? String(body.icon) : existing.icon,
-          body.description !== undefined ? String(body.description) : existing.description,
-          body.columns !== undefined ? JSON.stringify(body.columns) : existing.columns_json,
-          body.views !== undefined ? JSON.stringify(body.views) : existing.views_json,
-          id
-        ).run();
-        const updated = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
-        return jsonResponse(request, { database: serializeDatabase(updated) });
+        const database = await updateTableDomain(env, dbIdMatch[1], body);
+        return jsonResponse(request, { database });
       }
 
       if (dbIdMatch && method === "DELETE") {
-        const id = dbIdMatch[1];
-        const atts = await env.DB.prepare(
-          `SELECT a.* FROM attachments a JOIN rows r ON r.id = a.row_id WHERE r.database_id = ?`
-        ).bind(id).all();
-        for (const a of atts.results || []) await deleteStoredFile(env, a);
-        await env.DB.prepare(`DELETE FROM databases WHERE id = ?`).bind(id).run();
-        return jsonResponse(request, { ok: true });
+        const out = await deleteTableDomain(env, dbIdMatch[1]);
+        return jsonResponse(request, out);
       }
 
       // ── Rows & Pages ──
       const dbRowsMatch = path.match(/^\/api\/databases\/([^/]+)\/rows$/);
       if (dbRowsMatch && method === "GET") {
-        const dbId = dbRowsMatch[1];
-        const includeSub = url.searchParams.get("include_subpages") === "true";
-        const sql = includeSub
-          ? `SELECT * FROM rows WHERE database_id = ? ORDER BY position ASC, updated_at DESC`
-          : `SELECT * FROM rows WHERE database_id = ? AND parent_row_id IS NULL ORDER BY position ASC, updated_at DESC`;
-        const res = await env.DB.prepare(sql).bind(dbId).all();
-        const rows = await enrichRows(env, request.url, res.results || []);
-        return jsonResponse(request, { rows });
+        const result = await queryDatabaseRowsDomain(env, request.url, dbRowsMatch[1], {
+          limit: url.searchParams.get("limit") || 100,
+          offset: url.searchParams.get("offset") || 0,
+          q: url.searchParams.get("q") || undefined,
+          status: url.searchParams.get("status") || undefined,
+          filter_col: url.searchParams.get("filter_col") || undefined,
+          filter_val: url.searchParams.get("filter_val") || undefined,
+          sort: url.searchParams.get("sort") || undefined,
+          include_subpages: url.searchParams.get("include_subpages") === "true",
+          include_body: url.searchParams.get("include_body") === "true",
+        });
+        return jsonResponse(request, result);
       }
 
       if (dbRowsMatch && method === "POST") {
