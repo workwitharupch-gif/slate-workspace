@@ -504,7 +504,7 @@ export function App() {
           ) : activeNav.type === "team" ? (
             <TeamView currentUser={user} />
           ) : currentDb ? (
-            <div className="px-8 py-7 max-w-[1380px]">
+            <div className="w-full px-8 py-6">
               {/* Editable Database Header */}
               <div className="mb-5 flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0 flex-1">
@@ -526,7 +526,7 @@ export function App() {
                       onKeyDown={(e) => {
                         if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                       }}
-                      className="text-[28px] font-bold tracking-tight text-[#1F1F1D] bg-transparent hover:bg-[#FAFAF8] focus:bg-[#FAFAF8] rounded px-1 -mx-1 focus:outline-none w-full max-w-[600px]"
+                      className="text-[28px] font-bold tracking-tight text-[#1F1F1D] bg-transparent hover:bg-[#FAFAF8] focus:bg-[#FAFAF8] rounded px-1 -mx-1 focus:outline-none w-full"
                     />
                   </div>
                   <input
@@ -541,7 +541,7 @@ export function App() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                     }}
-                    className="text-[14px] text-[#787774] placeholder:text-[#C2C2BC] mt-0.5 bg-transparent hover:bg-[#FAFAF8] focus:bg-[#FAFAF8] rounded px-1 -mx-1 focus:outline-none w-full max-w-[680px]"
+                    className="text-[14px] text-[#787774] placeholder:text-[#C2C2BC] mt-0.5 bg-transparent hover:bg-[#FAFAF8] focus:bg-[#FAFAF8] rounded px-1 -mx-1 focus:outline-none w-full"
                   />
                 </div>
 

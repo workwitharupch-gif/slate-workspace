@@ -67,7 +67,7 @@ export function ListView({
           onLoadMore();
         }
       }}
-      className="border border-[#E8E8E5] rounded-xl overflow-y-auto bg-white max-h-[calc(100vh-235px)]"
+      className="border border-[#E8E8E5] rounded-xl overflow-y-auto bg-white max-h-[calc(100vh-220px)]"
     >
       <div
         style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative", width: "100%" }}
@@ -215,7 +215,7 @@ export function GalleryView({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
         {rows.map((row) => {
           const statusVal =
             statusCol && typeof row.properties?.[statusCol.id] === "string"

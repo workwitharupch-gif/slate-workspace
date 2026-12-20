@@ -444,7 +444,7 @@ export function BoardView({
                   setDraggingId(null);
                   setDraggingFromGroup(null);
                 }}
-                className={`w-[280px] shrink-0 rounded-xl p-2.5 transition-colors border flex flex-col ${
+                className={`w-[296px] shrink-0 rounded-xl p-2.5 transition-colors border flex flex-col ${
                   isOver ? "bg-[#F0F4FA] border-[#B8D4F4]" : "bg-[#F7F7F5] border-transparent"
                 }`}
               >
@@ -452,7 +452,7 @@ export function BoardView({
                 <div className="flex items-center justify-between px-1 mb-2.5 shrink-0">
                   <div className="flex items-center gap-2 min-w-0">
                     <span
-                      className={`text-[12px] font-medium px-2.5 py-0.5 rounded-full border truncate max-w-[180px] ${getPillStyle(
+                      className={`text-[12px] font-medium px-2.5 py-0.5 rounded-full border truncate max-w-[204px] ${getPillStyle(
                         opt.color
                       )}`}
                       title={opt.label}
@@ -473,7 +473,7 @@ export function BoardView({
                 </div>
 
                 {/* Independently Scrollable Per-Column Card List */}
-                <div className="space-y-2.5 max-h-[calc(100vh-310px)] overflow-y-auto pr-0.5">
+                <div className="space-y-2.5 max-h-[calc(100vh-270px)] overflow-y-auto pr-0.5">
                   {bucket.rows.map((r) => renderCard(r, opt.label))}
                   <ColumnLazySentinel
                     hasMore={bucket.has_more}
@@ -518,7 +518,7 @@ export function BoardView({
                   setDraggingId(null);
                   setDraggingFromGroup(null);
                 }}
-                className={`w-[280px] shrink-0 rounded-xl p-2.5 border flex flex-col ${
+                className={`w-[296px] shrink-0 rounded-xl p-2.5 border flex flex-col ${
                   isOver
                     ? "bg-[#F0F4FA] border-[#B8D4F4]"
                     : "bg-[#FAFAF9] border-dashed border-[#E2E2DE]"
@@ -532,7 +532,7 @@ export function BoardView({
                     {bucket.total.toLocaleString()}
                   </span>
                 </div>
-                <div className="space-y-2.5 max-h-[calc(100vh-310px)] overflow-y-auto pr-0.5">
+                <div className="space-y-2.5 max-h-[calc(100vh-270px)] overflow-y-auto pr-0.5">
                   {bucket.rows.map((r) => renderCard(r, key))}
                   <ColumnLazySentinel
                     hasMore={bucket.has_more}

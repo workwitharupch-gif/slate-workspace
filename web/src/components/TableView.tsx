@@ -326,14 +326,14 @@ export function TableView({
             onLoadMore();
           }
         }}
-        className={`w-full overflow-auto border border-[#E8E8E5] rounded-xl bg-white max-h-[calc(100vh-235px)] ${
+        className={`w-full overflow-auto border border-[#E8E8E5] rounded-xl bg-white max-h-[calc(100vh-220px)] ${
           rows.length <= 8 ? "pb-24" : ""
         }`}
       >
         <table className="w-max min-w-full border-collapse text-left">
           <thead className="sticky top-0 z-10">
             <tr className="bg-[#FAFAF9] border-b border-[#E8E8E5] text-[12px] font-medium text-[#787774]">
-              <th className="py-2.5 px-3.5 border-r border-[#EFEFEC] min-w-[260px] max-w-[420px]">
+              <th className="py-2.5 px-3.5 border-r border-[#EFEFEC] min-w-[280px] max-w-[480px]">
                 Title
               </th>
               {database.columns.map((col) => (
@@ -377,7 +377,7 @@ export function TableView({
                 className="group hover:bg-[#FAFAF8] transition-colors align-middle"
               >
                 {/* Title Cell with Notion Hover OPEN button */}
-                <td className="py-2.5 px-3.5 border-r border-[#EFEFEC] max-w-[420px]">
+                <td className="py-2.5 px-3.5 border-r border-[#EFEFEC] max-w-[480px]">
                   <div className="flex items-center justify-between gap-2">
                     <button
                       onClick={() => onOpenRow(row.id)}
@@ -746,7 +746,7 @@ export function TableView({
                           className="w-full text-[13px] bg-white border border-[#1F1F1D] rounded px-2 py-0.5 focus:outline-none"
                         />
                       ) : (
-                        <span className="text-[13px] text-[#3B3A37] truncate block max-w-[160px] cursor-text">
+                        <span className="text-[13px] text-[#3B3A37] truncate block max-w-[240px] cursor-text">
                           {strVal || <span className="text-[#C2C2BC]">—</span>}
                         </span>
                       )}
