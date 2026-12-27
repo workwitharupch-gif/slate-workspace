@@ -28,9 +28,11 @@ import {
 } from "../lib/types";
 import { IconGlyph } from "./IconGlyph";
 import { DocCellPicker } from "./DocCellPicker";
+import { RelationCellPicker } from "./RelationCellPicker";
 
 export function TableView({
   database,
+  allDatabases = [],
   rows,
   totalRows,
   hasMore,
@@ -45,12 +47,13 @@ export function TableView({
   onMediaChanged,
 }: {
   database: Database;
+  allDatabases?: Database[];
   rows: RowItem[];
   totalRows?: number;
   hasMore?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
-  onOpenRow: (rowId: string) => void;
+  onOpenRow: (rowId: string, databaseId?: string) => void;
   onOpenDoc: (docId: string) => void;
   onCreateRow: (title?: string) => void;
   onUpdateRow: (
@@ -409,6 +412,24 @@ export function TableView({
                           row={row}
                           column={col}
                           onOpenDoc={onOpenDoc}
+                          onUpdateProperty={(colId, val) =>
+                            onUpdateRow(row.id, { properties: { [colId]: val } })
+                          }
+                        />
+                      </td>
+                    );
+                  }
+
+                  if (col.type === "relation") {
+                    return (
+                      <td key={col.id} className="py-2 px-3 border-r border-[#EFEFEC]">
+                        <RelationCellPicker
+                          row={row}
+                          column={col}
+                          allDatabases={allDatabases}
+                          onOpenRow={(targetRowId, targetDbId) =>
+                            onOpenRow(targetRowId, targetDbId)
+                          }
                           onUpdateProperty={(colId, val) =>
                             onUpdateRow(row.id, { properties: { [colId]: val } })
                           }
@@ -842,6 +863,7 @@ export function TableView({
             className="text-[13px] bg-white border border-[#DCDCD8] rounded-md px-2.5 py-1.5"
           >
             <option value="doc">Pages &amp; Docs (Script / Blog / Notes)</option>
+            <option value="relation">Relation (Link Rows Across Tables)</option>
             <option value="media">Files &amp; Media (Video / Audio / Image)</option>
             <option value="text">Text</option>
             <option value="select">Status / Select</option>

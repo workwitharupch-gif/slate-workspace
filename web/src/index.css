@@ -202,3 +202,38 @@
   font-weight: 600;
   text-align: left;
 }
+
+/* Two-Column Layout Block inside Rich Docs */
+.slate-doc-editor .ProseMirror div[data-type="columns"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0.9em 0;
+  align-items: start;
+}
+
+@media (max-width: 720px) {
+  .slate-doc-editor .ProseMirror div[data-type="columns"] {
+    grid-template-columns: 1fr;
+  }
+}
+
+.slate-doc-editor .ProseMirror div[data-type="column"] {
+  border: 1px dashed #E4E4E0;
+  border-radius: 0.65rem;
+  padding: 0.65rem 0.85rem;
+  min-width: 0;
+  background: #FDFDFC;
+}
+
+.slate-doc-editor .ProseMirror div[data-type="column"]:focus-within {
+  border-color: #C2C2BC;
+  background: #FFFFFF;
+}
+
+.slate-doc-editor .ProseMirror .slate-callout-body p:first-child {
+  margin-top: 0;
+}
+.slate-doc-editor .ProseMirror .slate-callout-body p:last-child {
+  margin-bottom: 0;
+}

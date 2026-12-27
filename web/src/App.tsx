@@ -86,7 +86,7 @@ export function App() {
   const [openRowDbOverride, setOpenRowDbOverride] = useState<Database | undefined>(undefined);
   const [fullPageMode, setFullPageMode] = useState(false);
   const [studioModal, setStudioModal] = useState<
-    { mode: "create" } | { mode: "edit"; db: Database } | null
+    { mode: "create"; defaultFolder?: string } | { mode: "edit"; db: Database } | null
   >(null);
   const [showSearchModal, setShowSearchModal] = useState(false);
 
@@ -434,7 +434,7 @@ export function App() {
             setOpenRowId(null);
           }}
           onOpenSearch={() => setShowSearchModal(true)}
-          onNewTable={() => setStudioModal({ mode: "create" })}
+          onNewTable={(defaultFolder) => setStudioModal({ mode: "create", defaultFolder })}
           onCustomizeTable={(db) => setStudioModal({ mode: "edit", db })}
           onDeleteTable={handleDeleteTable}
           onCollapse={() => setSidebarOpen(false)}
@@ -771,12 +771,19 @@ export function App() {
                   {activeView.type === "table" && (
                     <TableView
                       database={currentDb}
+                      allDatabases={databases}
                       rows={displayedRows}
                       totalRows={rowsTotal}
                       hasMore={hasMore}
                       loadingMore={loadingMore}
                       onLoadMore={loadMoreRows}
-                      onOpenRow={(id) => openPage(id, false, currentDb)}
+                      onOpenRow={(id, targetDbId) =>
+                        openPage(
+                          id,
+                          false,
+                          targetDbId ? databases.find((d) => d.id === targetDbId) || currentDb : currentDb
+                        )
+                      }
                       onOpenDoc={(docId) => openPage(docId, true, currentDb)}
                       onCreateRow={(t) => handleCreateRow(t || "Untitled")}
                       onUpdateRow={handleUpdateRow}
@@ -824,14 +831,21 @@ export function App() {
         <RowPageView
           rowId={openRowId}
           database={openRowDbOverride || currentDb}
+          allDatabases={databases}
           fullScreen={fullPageMode}
           onToggleFullScreen={() => setFullPageMode((v) => !v)}
           onClose={() => {
             setOpenRowId(null);
             setFullPageMode(false);
           }}
-          onOpenRow={(id, preferFull) =>
-            openPage(id, preferFull ?? fullPageMode, openRowDbOverride || currentDb)
+          onOpenRow={(id, preferFull, targetDbId) =>
+            openPage(
+              id,
+              preferFull ?? fullPageMode,
+              targetDbId
+                ? databases.find((d) => d.id === targetDbId) || openRowDbOverride || currentDb
+                : openRowDbOverride || currentDb
+            )
           }
           onRowChanged={() => {
             if (activeNav.type === "database" && currentDb) {
@@ -858,6 +872,8 @@ export function App() {
         <TableStudioModal
           mode={studioModal.mode}
           initialDatabase={studioModal.mode === "edit" ? studioModal.db : undefined}
+          defaultFolder={studioModal.mode === "create" ? studioModal.defaultFolder : undefined}
+          allDatabases={databases}
           onClose={() => setStudioModal(null)}
           onSaved={(db) => {
             setStudioModal(null);

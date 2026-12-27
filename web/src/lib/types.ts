@@ -2,6 +2,7 @@ export type ColumnType =
   | "select"
   | "multi_select"
   | "doc"
+  | "relation"
   | "media"
   | "text"
   | "number"
@@ -24,6 +25,7 @@ export interface ColumnDef {
   name: string;
   type: ColumnType;
   options?: SelectOption[];
+  relation_database_id?: string;
 }
 
 export type ViewType = "table" | "board" | "list" | "gallery";
@@ -41,6 +43,7 @@ export interface Database {
   title: string;
   icon: string;
   description: string;
+  folder?: string;
   kind?: "table" | "docs";
   columns: ColumnDef[];
   views: ViewDef[];
@@ -79,6 +82,7 @@ export interface Attachment {
   external_url?: string | null;
   uploaded_by: string;
   created_at: string;
+  slate_ref?: string;
   url: string;
 }
 
@@ -98,6 +102,16 @@ export interface SubpageRef {
   icon: string;
   approval_status: string;
   updated_at: string;
+}
+
+export interface BacklinkRef {
+  id: string;
+  database_id: string;
+  database_title: string;
+  title: string;
+  icon: string;
+  column_id: string;
+  column_name: string;
 }
 
 export type PropertyValue = string | boolean | number | string[];
@@ -121,7 +135,8 @@ export interface RowItem {
   match_source?: "title" | "property" | "body";
   comments?: CommentItem[];
   subpages?: SubpageRef[];
-  linked_docs?: Record<string, SubpageRef & { database_id?: string }>;
+  linked_docs?: Record<string, SubpageRef & { database_id?: string; database_title?: string }>;
+  backlinks?: BacklinkRef[];
   database_title?: string;
 }
 

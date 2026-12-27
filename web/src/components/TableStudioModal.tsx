@@ -30,6 +30,7 @@ const COLUMN_TYPE_LABELS: Record<ColumnType, string> = {
   select: "Status / Select",
   multi_select: "Multi-Select Tags",
   doc: "Pages & Docs (Script / Blog / Notes)",
+  relation: "Relation (Link Rows Across Tables)",
   media: "Files & Media (Video / Audio / Image)",
   text: "Text",
   number: "Number",
@@ -159,18 +160,26 @@ function makeSlug(name: string) {
 export function TableStudioModal({
   mode,
   initialDatabase,
+  defaultFolder,
+  allDatabases = [],
   onClose,
   onSaved,
 }: {
   mode: "create" | "edit";
   initialDatabase?: Database;
+  defaultFolder?: string;
+  allDatabases?: Database[];
   onClose: () => void;
   onSaved: (db: Database) => void;
 }) {
   const [tab, setTab] = useState<"basics" | "columns" | "views">("basics");
   const [title, setTitle] = useState(initialDatabase?.title || "");
   const [description, setDescription] = useState(initialDatabase?.description || "");
+  const [folder, setFolder] = useState(initialDatabase?.folder || defaultFolder || "");
   const [icon, setIcon] = useState(initialDatabase?.icon || "table");
+  const existingFolders = Array.from(
+    new Set(allDatabases.map((d) => (d.folder || "").trim()).filter(Boolean))
+  );
   const [columns, setColumns] = useState<ColumnDef[]>(
     initialDatabase
       ? JSON.parse(JSON.stringify(initialDatabase.columns))
@@ -310,6 +319,7 @@ export function TableStudioModal({
         const res = await api.createDatabase({
           title: title.trim(),
           description: description.trim(),
+          folder: folder.trim(),
           icon,
           columns: cleanedCols,
           views: cleanedViews,
@@ -319,6 +329,7 @@ export function TableStudioModal({
         const res = await api.updateDatabase(initialDatabase.id, {
           title: title.trim(),
           description: description.trim(),
+          folder: folder.trim(),
           icon,
           columns: cleanedCols,
           views: cleanedViews,
@@ -413,6 +424,24 @@ export function TableStudioModal({
                     className="w-full text-[13.5px] border border-[#E2E2DE] rounded-lg px-3 py-2 focus:outline-none focus:border-[#1F1F1D]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-[#55544F] mb-1.5">
+                  Sidebar Folder / Group (optional)
+                </label>
+                <input
+                  list="slate-folder-suggestions"
+                  value={folder}
+                  onChange={(e) => setFolder(e.target.value)}
+                  placeholder="e.g. D2C Brand Breakdowns, SaaS Brand Breakdowns, Playbooks..."
+                  className="w-full text-[13.5px] border border-[#E2E2DE] rounded-lg px-3 py-2 focus:outline-none focus:border-[#1F1F1D]"
+                />
+                <datalist id="slate-folder-suggestions">
+                  {existingFolders.map((f) => (
+                    <option key={f} value={f} />
+                  ))}
+                </datalist>
               </div>
 
               <div>
@@ -557,6 +586,29 @@ export function TableStudioModal({
                           </button>
                         </div>
                       </div>
+
+                      {col.type === "relation" && (
+                        <div className="flex flex-wrap items-center gap-2 pl-6 text-[12.5px]">
+                          <span className="text-[#787774]">Related table:</span>
+                          <select
+                            value={col.relation_database_id || ""}
+                            onChange={(e) =>
+                              updateColumn(idx, {
+                                relation_database_id: e.target.value || undefined,
+                              })
+                            }
+                            className="text-[12.5px] bg-white border border-[#DCDCD8] rounded-lg px-2.5 py-1 text-[#1F1F1D]"
+                          >
+                            <option value="">Any table in workspace</option>
+                            {allDatabases.map((db) => (
+                              <option key={db.id} value={db.id}>
+                                {db.folder ? `${db.folder} / ` : ""}
+                                {db.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
                       {/* Options Editor for Select / Multi-Select */}
                       {(col.type === "select" || col.type === "multi_select") && (

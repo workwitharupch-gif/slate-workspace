@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Underline from "@tiptap/extension-underline";
@@ -17,16 +17,21 @@ import {
   AlignLeft,
   AlignRight,
   Bold,
+  ChevronRightSquare,
   Code,
+  Columns2,
   FileCode2,
   FileText,
   Highlighter,
+  Image as ImageIcon,
   Italic,
+  Lightbulb,
   Link2,
   List,
   ListChecks,
   ListOrdered,
   ListTree,
+  Loader2,
   Minus,
   Quote,
   Redo2,
@@ -35,7 +40,18 @@ import {
   Table as TableIcon,
   Underline as UnderlineIcon,
   Undo2,
+  Upload,
+  Video,
 } from "lucide-react";
+import { api } from "../lib/api";
+import {
+  SlateCallout,
+  SlateColumn,
+  SlateColumns,
+  SlateImage,
+  SlateToggle,
+  SlateVideo,
+} from "./SlateDocExtensions";
 
 export const DOC_TEMPLATES: Record<
   string,
@@ -115,17 +131,29 @@ export const DOC_TEMPLATES: Record<
 
 export function RichDocEditor({
   docId,
+  rowId,
   initialHtml,
   onChange,
-  placeholder = "Start writing a script, blog post, notes, or brief... (supports # H1, ## H2, ### H3, **bold**, lists, tables, and Google Docs paste)",
+  onMediaUploaded,
+  placeholder = "Start writing a script, blog post, notes, or brief... (supports images, videos, callouts, toggles, 2 columns, headings, lists, and tables)",
 }: {
   docId: string;
+  rowId?: string;
   initialHtml: string;
   onChange: (html: string) => void;
+  onMediaUploaded?: () => void;
   placeholder?: string;
 }) {
   const [showTemplates, setShowTemplates] = useState(false);
   const [showOutline, setShowOutline] = useState(false);
+  const [mediaModal, setMediaModal] = useState<"image" | "video" | null>(null);
+  const [mediaUrlInput, setMediaUrlInput] = useState("");
+  const [posterUrlInput, setPosterUrlInput] = useState("");
+  const [captionInput, setCaptionInput] = useState("");
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [mediaError, setMediaError] = useState("");
+  const imgFileRef = useRef<HTMLInputElement | null>(null);
+  const vidFileRef = useRef<HTMLInputElement | null>(null);
   const [stats, setStats] = useState({ words: 0, chars: 0 });
   const [headings, setHeadings] = useState<Array<{ level: number; text: string; pos: number }>>([]);
 
@@ -149,6 +177,12 @@ export function RichDocEditor({
       TableRow,
       TableHeader,
       TableCell,
+      SlateImage,
+      SlateVideo,
+      SlateCallout,
+      SlateToggle,
+      SlateColumn,
+      SlateColumns,
       Placeholder.configure({ placeholder }),
     ],
     content: initialHtml || "",
@@ -232,6 +266,118 @@ export function RichDocEditor({
     setShowTemplates(false);
   }
 
+  function insertImageBlock(src: string, caption = "", attachmentId = "") {
+    if (!editor || !src.trim()) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "slateImage",
+        attrs: {
+          src: src.trim(),
+          alt: caption.trim(),
+          caption: caption.trim(),
+          attachmentId,
+        },
+      })
+      .run();
+    onChange(editor.getHTML());
+    setMediaModal(null);
+    setMediaUrlInput("");
+    setCaptionInput("");
+    setMediaError("");
+  }
+
+  function insertVideoBlock(src: string, poster = "", caption = "", attachmentId = "") {
+    if (!editor || !src.trim()) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "slateVideo",
+        attrs: {
+          src: src.trim(),
+          poster: poster.trim(),
+          caption: caption.trim(),
+          attachmentId,
+          posterAttachmentId: "",
+        },
+      })
+      .run();
+    onChange(editor.getHTML());
+    setMediaModal(null);
+    setMediaUrlInput("");
+    setPosterUrlInput("");
+    setCaptionInput("");
+    setMediaError("");
+  }
+
+  async function handleInlineMediaUpload(file: File | undefined, kind: "image" | "video") {
+    if (!file || !rowId) return;
+    setUploadingMedia(true);
+    setMediaError("");
+    try {
+      const att = await api.uploadMediaChunked(rowId, file);
+      if (kind === "image") {
+        insertImageBlock(att.url, captionInput.trim() || file.name, att.id);
+      } else {
+        insertVideoBlock(att.url, posterUrlInput.trim(), captionInput.trim() || file.name, att.id);
+      }
+      onMediaUploaded?.();
+    } catch (err) {
+      setMediaError(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
+  function insertCallout() {
+    if (!editor) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "slateCallout",
+        attrs: { tone: "info" },
+        content: [{ type: "paragraph", content: [{ type: "text", text: "Key insight or callout note..." }] }],
+      })
+      .run();
+  }
+
+  function insertToggle() {
+    if (!editor) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "slateToggle",
+        attrs: { summary: "Toggle section", open: true },
+        content: [{ type: "paragraph", content: [{ type: "text", text: "Add collapsible details here..." }] }],
+      })
+      .run();
+  }
+
+  function insertTwoColumns() {
+    if (!editor) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "slateColumns",
+        content: [
+          {
+            type: "slateColumn",
+            content: [{ type: "paragraph", content: [{ type: "text", text: "Left column (drop or insert image/video here)" }] }],
+          },
+          {
+            type: "slateColumn",
+            content: [{ type: "paragraph", content: [{ type: "text", text: "Right column (breakdown notes)" }] }],
+          },
+        ],
+      })
+      .run();
+  }
+
   if (!editor) return null;
 
   const readMins = Math.max(1, Math.ceil(stats.words / 220));
@@ -302,8 +448,39 @@ export function RichDocEditor({
         <button type="button" onClick={() => editor.chain().focus().toggleTaskList().run()} title="Checklist" className={tbBtn(editor.isActive("taskList"))}>
           <ListChecks className="w-3.5 h-3.5" />
         </button>
-        <button type="button" onClick={() => editor.chain().focus().toggleBlockquote().run()} title="Callout / Quote" className={tbBtn(editor.isActive("blockquote"))}>
+        <button type="button" onClick={() => editor.chain().focus().toggleBlockquote().run()} title="Quote" className={tbBtn(editor.isActive("blockquote"))}>
           <Quote className="w-3.5 h-3.5" />
+        </button>
+        <button type="button" onClick={insertCallout} title="Callout / Highlight box" className={tbBtn(editor.isActive("slateCallout"))}>
+          <Lightbulb className="w-3.5 h-3.5" />
+        </button>
+        <button type="button" onClick={insertToggle} title="Collapsible Toggle" className={tbBtn(editor.isActive("slateToggle"))}>
+          <ChevronRightSquare className="w-3.5 h-3.5" />
+        </button>
+        <button type="button" onClick={insertTwoColumns} title="Two-Column Layout (e.g. image left, notes right)" className={tbBtn(editor.isActive("slateColumns"))}>
+          <Columns2 className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setMediaError("");
+            setMediaModal(mediaModal === "image" ? null : "image");
+          }}
+          title="Insert inline image with caption"
+          className={tbBtn(mediaModal === "image")}
+        >
+          <ImageIcon className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setMediaError("");
+            setMediaModal(mediaModal === "video" ? null : "video");
+          }}
+          title="Insert inline video with poster frame"
+          className={tbBtn(mediaModal === "video")}
+        >
+          <Video className="w-3.5 h-3.5" />
         </button>
         <button type="button" onClick={() => editor.chain().focus().toggleCodeBlock().run()} title="Code / Prompt block" className={tbBtn(editor.isActive("codeBlock"))}>
           <FileCode2 className="w-3.5 h-3.5" />
@@ -393,6 +570,121 @@ export function RichDocEditor({
           )}
         </div>
       </div>
+
+      {/* Inline Media Insert Drawer (Image / Video with Poster & Caption) */}
+      {mediaModal && (
+        <div className="px-4 py-3 bg-[#FAFAF9] border-b border-[#E8E8E5] space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[12.5px] font-semibold text-[#1F1F1D] flex items-center gap-1.5">
+              {mediaModal === "image" ? (
+                <>
+                  <ImageIcon className="w-3.5 h-3.5 text-[#787774]" /> Insert Inline Image
+                </>
+              ) : (
+                <>
+                  <Video className="w-3.5 h-3.5 text-[#787774]" /> Insert Inline Video
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMediaModal(null)}
+              className="text-[12px] text-[#787774] hover:text-[#1F1F1D] cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+
+          <input
+            ref={imgFileRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              handleInlineMediaUpload(e.target.files?.[0], "image");
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={vidFileRef}
+            type="file"
+            accept="video/*"
+            className="hidden"
+            onChange={(e) => {
+              handleInlineMediaUpload(e.target.files?.[0], "video");
+              e.target.value = "";
+            }}
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              value={mediaUrlInput}
+              onChange={(e) => setMediaUrlInput(e.target.value)}
+              placeholder={
+                mediaModal === "image"
+                  ? "Paste image URL (or upload below)..."
+                  : "Paste video MP4/WebM URL (or upload below)..."
+              }
+              className="text-[12.5px] bg-white border border-[#DCDCD8] rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-[#1F1F1D]"
+            />
+            <input
+              value={captionInput}
+              onChange={(e) => setCaptionInput(e.target.value)}
+              placeholder="Caption (optional)..."
+              className="text-[12.5px] bg-white border border-[#DCDCD8] rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-[#1F1F1D]"
+            />
+          </div>
+
+          {mediaModal === "video" && (
+            <input
+              value={posterUrlInput}
+              onChange={(e) => setPosterUrlInput(e.target.value)}
+              placeholder="Poster thumbnail image URL (optional)..."
+              className="w-full text-[12.5px] bg-white border border-[#DCDCD8] rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-[#1F1F1D]"
+            />
+          )}
+
+          {mediaError && <div className="text-[12px] text-[#B42318]">{mediaError}</div>}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {rowId && (
+              <button
+                type="button"
+                disabled={uploadingMedia}
+                onClick={() =>
+                  mediaModal === "image"
+                    ? imgFileRef.current?.click()
+                    : vidFileRef.current?.click()
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-[#EFEFEC] border border-[#DCDCD8] rounded-lg text-[12.5px] font-medium text-[#1F1F1D] cursor-pointer disabled:opacity-60"
+              >
+                {uploadingMedia ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Uploading...
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-3.5 h-3.5" /> Upload{" "}
+                    {mediaModal === "image" ? "Image File" : "Video File"}
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!mediaUrlInput.trim() || uploadingMedia}
+              onClick={() =>
+                mediaModal === "image"
+                  ? insertImageBlock(mediaUrlInput, captionInput)
+                  : insertVideoBlock(mediaUrlInput, posterUrlInput, captionInput)
+              }
+              className="px-3 py-1.5 bg-[#1F1F1D] hover:bg-[#333330] disabled:opacity-40 text-white text-[12.5px] font-medium rounded-lg cursor-pointer"
+            >
+              Insert from URL
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Collapsible Document Outline */}
       {showOutline && (

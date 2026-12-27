@@ -34,6 +34,7 @@ import {
 import { ICON_CHOICES, IconGlyph } from "./IconGlyph";
 import { DOC_TEMPLATES, RichDocEditor } from "./RichDocEditor";
 import { DocCellPicker } from "./DocCellPicker";
+import { RelationCellPicker } from "./RelationCellPicker";
 
 function extractYoutubeEmbed(url: string): string | null {
   const m = url.match(
@@ -45,6 +46,7 @@ function extractYoutubeEmbed(url: string): string | null {
 export function RowPageView({
   rowId,
   database,
+  allDatabases = [],
   fullScreen,
   onToggleFullScreen,
   onClose,
@@ -54,10 +56,11 @@ export function RowPageView({
 }: {
   rowId: string;
   database?: Database;
+  allDatabases?: Database[];
   fullScreen: boolean;
   onToggleFullScreen: () => void;
   onClose: () => void;
-  onOpenRow: (id: string, preferFullScreen?: boolean) => void;
+  onOpenRow: (id: string, preferFullScreen?: boolean, databaseId?: string) => void;
   onRowChanged: () => void;
   onRowDeleted: () => void;
 }) {
@@ -416,6 +419,16 @@ export function RowPageView({
                                 onOpenDoc={(docId) => onOpenRow(docId, true)}
                                 onUpdateProperty={(colId, value) => updateProperty(colId, value)}
                               />
+                            ) : col.type === "relation" ? (
+                              <RelationCellPicker
+                                row={row}
+                                column={col}
+                                allDatabases={allDatabases}
+                                onOpenRow={(targetRowId, targetDbId) =>
+                                  onOpenRow(targetRowId, fullScreen, targetDbId)
+                                }
+                                onUpdateProperty={(colId, value) => updateProperty(colId, value)}
+                              />
                             ) : col.type === "select" ? (
                               <select
                                 value={typeof val === "string" ? val : ""}
@@ -524,13 +537,48 @@ export function RowPageView({
                 </div>
                 <RichDocEditor
                   docId={row.id}
+                  rowId={row.id}
                   initialHtml={docHtml}
                   onChange={(nextHtml) => {
                     setDocHtml(nextHtml);
                     scheduleSave(title, nextHtml);
                   }}
+                  onMediaUploaded={() => {
+                    loadRow();
+                    onRowChanged();
+                  }}
                 />
               </div>
+
+              {/* Backlinks (Rows from Other Tables Linking Here) */}
+              {row.backlinks && row.backlinks.length > 0 && (
+                <div className="space-y-2">
+                  <h2 className="text-[14px] font-semibold text-[#1F1F1D] flex items-center gap-1.5">
+                    <Link2 className="w-4 h-4 text-[#787774]" />
+                    Linked From ({row.backlinks.length})
+                  </h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {row.backlinks.map((bl) => (
+                      <button
+                        key={`${bl.id}-${bl.column_id}`}
+                        type="button"
+                        onClick={() => onOpenRow(bl.id, fullScreen, bl.database_id)}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-[#E6EEF8] bg-[#F7FAFE] hover:bg-[#EDF4FC] text-left cursor-pointer transition"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <IconGlyph name={bl.icon} className="w-3.5 h-3.5 text-[#3B6EA5] shrink-0" />
+                          <span className="text-[13px] font-medium text-[#1F3A5F] truncate">
+                            {bl.title}
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-[#6B7E96] shrink-0 truncate max-w-[140px]">
+                          {bl.database_title} · {bl.column_name}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Attached Sub-Pages (with 1-click Script / Blog / Notes / Blank picker) */}
               <div className="relative">
@@ -803,7 +851,7 @@ export function RowPageView({
                               src={att.url}
                               alt={att.filename}
                               onClick={() => setLightboxImg(att)}
-                              className="w-full h-[168px] object-cover cursor-zoom-in"
+                              className="w-full max-h-[420px] object-contain bg-[#F7F7F5] cursor-zoom-in block"
                             />
                             <div className="px-3 py-2 flex items-center justify-between text-[12px] text-[#55544F] bg-[#FAFAF9]">
                               <span className="truncate">{att.filename}</span>

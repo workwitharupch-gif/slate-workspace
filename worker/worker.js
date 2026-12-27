@@ -239,8 +239,145 @@ function escapeHtml(str = "") {
     .replace(/"/g, "&quot;");
 }
 
+function unescapeHtml(str = "") {
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function stripTags(html = "") {
+  return unescapeHtml(String(html).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+}
+
+function extractAttr(tag, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const m = String(tag || "").match(re);
+  return m ? unescapeHtml(m[1] ?? m[2] ?? m[3] ?? "") : "";
+}
+
+function extractAttachmentIdFromUrl(raw = "") {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m1 = s.match(/^slate-att:\/\/([a-zA-Z0-9_-]+)/);
+  if (m1) return m1[1];
+  const m2 = s.match(/\/api\/media\/file\/([a-zA-Z0-9_-]+)/);
+  if (m2) return m2[1];
+  return "";
+}
+
+async function signAttachmentUrlById(env, requestUrl, attId) {
+  const exp = Math.floor(Date.now() / 1000) + MEDIA_SIG_TTL_SECONDS;
+  const sig = await signMediaToken(env.APP_SECRET, attId, exp);
+  const base = env.PUBLIC_WORKER_URL || new URL(requestUrl).origin;
+  return `${base}/api/media/file/${attId}?exp=${exp}&sig=${sig}`;
+}
+
+function normalizeDocHtmlForStorage(html = "") {
+  if (!html || typeof html !== "string") return "";
+  let out = html;
+
+  // 1. Replace any expiring /api/media/file/<att_id>?exp=...&sig=... URLs with permanent slate-att://<att_id>
+  out = out.replace(
+    /(\b(?:src|poster)\s*=\s*["'])([^"']*\/api\/media\/file\/([a-zA-Z0-9_-]+)(?:\?[^"']*)?)(["'])/gi,
+    (_m, pre, _fullUrl, attId, suf) => `${pre}slate-att://${attId}${suf}`
+  );
+
+  // 2. Normalize bare <figure> containing <img> (without data-type="slate-image") into slate-image figure
+  out = out.replace(/<figure(?![^>]*data-type=)([^>]*)>([\s\S]*?)<\/figure>/gi, (full, _attrs, inner) => {
+    const imgMatch = inner.match(/<img\b[^>]*>/i);
+    if (imgMatch) {
+      const src = extractAttr(imgMatch[0], "src");
+      const alt = extractAttr(imgMatch[0], "alt");
+      const capMatch = inner.match(/<figcaption[^>]*>([\s\S]*?)<\/figcaption>/i);
+      const caption = capMatch ? stripTags(capMatch[1]) : "";
+      const attId = extractAttr(imgMatch[0], "data-attachment-id") || extractAttachmentIdFromUrl(src);
+      const storedSrc = attId ? `slate-att://${attId}` : src;
+      return `<figure data-type="slate-image" data-src="${escapeHtml(storedSrc)}" data-alt="${escapeHtml(alt)}" data-caption="${escapeHtml(caption)}" data-attachment-id="${escapeHtml(attId)}"><img src="${escapeHtml(storedSrc)}" alt="${escapeHtml(alt)}" />${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ""}</figure>`;
+    }
+    const vidMatch = inner.match(/<video\b[^>]*>([\s\S]*?)<\/video>/i);
+    if (vidMatch) {
+      const tag = vidMatch[0];
+      const srcTag = vidMatch[1]?.match(/<source\b[^>]*>/i);
+      const src = extractAttr(tag, "src") || (srcTag ? extractAttr(srcTag[0], "src") : "");
+      const poster = extractAttr(tag, "poster");
+      const capMatch = inner.match(/<figcaption[^>]*>([\s\S]*?)<\/figcaption>/i);
+      const caption = capMatch ? stripTags(capMatch[1]) : "";
+      const attId = extractAttr(tag, "data-attachment-id") || extractAttachmentIdFromUrl(src);
+      const posterAttId = extractAttr(tag, "data-poster-attachment-id") || extractAttachmentIdFromUrl(poster);
+      const storedSrc = attId ? `slate-att://${attId}` : src;
+      const storedPoster = posterAttId ? `slate-att://${posterAttId}` : poster;
+      return `<figure data-type="slate-video" data-src="${escapeHtml(storedSrc)}" data-poster="${escapeHtml(storedPoster)}" data-caption="${escapeHtml(caption)}" data-attachment-id="${escapeHtml(attId)}" data-poster-attachment-id="${escapeHtml(posterAttId)}"><video src="${escapeHtml(storedSrc)}"${storedPoster ? ` poster="${escapeHtml(storedPoster)}"` : ""} controls playsinline preload="metadata"></video>${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ""}</figure>`;
+    }
+    return full;
+  });
+
+  return out;
+}
+
+async function resignDocMedia(env, requestUrl, docHtml = "", blocks = []) {
+  const attIds = new Set();
+  const scanStr = (s) => {
+    if (!s || typeof s !== "string") return;
+    for (const m of s.matchAll(/slate-att:\/\/([a-zA-Z0-9_-]+)/g)) attIds.add(m[1]);
+    for (const m of s.matchAll(/\/api\/media\/file\/([a-zA-Z0-9_-]+)/g)) attIds.add(m[1]);
+    for (const m of s.matchAll(/data-(?:poster-)?attachment-id=["']([a-zA-Z0-9_-]+)["']/gi)) attIds.add(m[1]);
+  };
+  scanStr(docHtml);
+  if (Array.isArray(blocks)) {
+    for (const b of blocks) {
+      if (b?.attachment_id) attIds.add(b.attachment_id);
+      if (b?.poster_attachment_id) attIds.add(b.poster_attachment_id);
+      if (b?.src) scanStr(b.src);
+      if (b?.poster) scanStr(b.poster);
+    }
+  }
+  if (attIds.size === 0) return { docHtml, blocks };
+
+  const signedMap = new Map();
+  await Promise.all(
+    Array.from(attIds).map(async (id) => {
+      signedMap.set(id, await signAttachmentUrlById(env, requestUrl, id));
+    })
+  );
+
+  const replaceRefs = (str) => {
+    if (!str || typeof str !== "string") return str;
+    let res = str.replace(/slate-att:\/\/([a-zA-Z0-9_-]+)/g, (_m, id) => signedMap.get(id) || _m);
+    res = res.replace(
+      /(https?:\/\/[^"'\s<>]*)?\/api\/media\/file\/([a-zA-Z0-9_-]+)(\?[^"'\s<>]*)?/g,
+      (_m, _origin, id) => signedMap.get(id) || _m
+    );
+    return res;
+  };
+
+  const nextHtml = replaceRefs(docHtml);
+  const nextBlocks = Array.isArray(blocks)
+    ? blocks.map((b) => {
+        if (!b || typeof b !== "object") return b;
+        const copy = { ...b };
+        if (copy.attachment_id && signedMap.has(copy.attachment_id)) {
+          copy.src = signedMap.get(copy.attachment_id);
+        } else if (copy.src) {
+          copy.src = replaceRefs(copy.src);
+        }
+        if (copy.poster_attachment_id && signedMap.has(copy.poster_attachment_id)) {
+          copy.poster = signedMap.get(copy.poster_attachment_id);
+        } else if (copy.poster) {
+          copy.poster = replaceRefs(copy.poster);
+        }
+        return copy;
+      })
+    : blocks;
+
+  return { docHtml: nextHtml, blocks: nextBlocks };
+}
+
 function inlineMdToHtml(text = "") {
   return escapeHtml(text)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/\*(.+?)\*/g, "<em>$1</em>")
     .replace(/`([^`]+)`/g, "<code>$1</code>");
@@ -270,9 +407,34 @@ function blocksToHtml(blocks = []) {
       closeLists();
       if (t === "heading1") parts.push(`<h1>${txt}</h1>`);
       else if (t === "heading2") parts.push(`<h2>${txt}</h2>`);
-      else if (t === "callout") parts.push(`<blockquote><p>${txt}</p></blockquote>`);
-      else if (t === "code") parts.push(`<pre><code>${escapeHtml(b.text || "")}</code></pre>`);
+      else if (t === "heading3") parts.push(`<h3>${txt}</h3>`);
+      else if (t === "image") {
+        const attId = b.attachment_id || extractAttachmentIdFromUrl(b.src || "");
+        const src = attId ? `slate-att://${attId}` : (b.src || "");
+        const alt = b.alt || b.caption || "";
+        const cap = b.caption || "";
+        parts.push(`<figure data-type="slate-image" data-src="${escapeHtml(src)}" data-alt="${escapeHtml(alt)}" data-caption="${escapeHtml(cap)}" data-attachment-id="${escapeHtml(attId)}"><img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" />${cap ? `<figcaption>${escapeHtml(cap)}</figcaption>` : ""}</figure>`);
+      } else if (t === "video") {
+        const attId = b.attachment_id || extractAttachmentIdFromUrl(b.src || "");
+        const posterAttId = b.poster_attachment_id || extractAttachmentIdFromUrl(b.poster || "");
+        const src = attId ? `slate-att://${attId}` : (b.src || "");
+        const poster = posterAttId ? `slate-att://${posterAttId}` : (b.poster || "");
+        const cap = b.caption || "";
+        parts.push(`<figure data-type="slate-video" data-src="${escapeHtml(src)}" data-poster="${escapeHtml(poster)}" data-caption="${escapeHtml(cap)}" data-attachment-id="${escapeHtml(attId)}" data-poster-attachment-id="${escapeHtml(posterAttId)}"><video src="${escapeHtml(src)}"${poster ? ` poster="${escapeHtml(poster)}"` : ""} controls playsinline preload="metadata"></video>${cap ? `<figcaption>${escapeHtml(cap)}</figcaption>` : ""}</figure>`);
+      } else if (t === "callout") {
+        const tone = b.tone || "note";
+        parts.push(`<div data-type="callout" data-tone="${escapeHtml(tone)}"><p>${txt}</p></div>`);
+      } else if (t === "toggle") {
+        const summary = escapeHtml(b.summary || b.text || "Toggle section");
+        const bodyHtml = Array.isArray(b.children) ? blocksToHtml(b.children) : `<p>${inlineMdToHtml(b.body || "")}</p>`;
+        parts.push(`<details data-type="toggle" open><summary>${summary}</summary><div data-type="toggle-content">${bodyHtml}</div></details>`);
+      } else if (t === "columns") {
+        const cols = Array.isArray(b.columns) ? b.columns : [];
+        const inner = cols.map((colBlocks) => `<div data-type="column">${Array.isArray(colBlocks) ? blocksToHtml(colBlocks) : `<p>${inlineMdToHtml(String(colBlocks || ""))}</p>`}</div>`).join("");
+        parts.push(`<div data-type="columns">${inner}</div>`);
+      } else if (t === "code") parts.push(`<pre><code>${escapeHtml(b.text || "")}</code></pre>`);
       else if (t === "divider") parts.push("<hr>");
+      else if (t === "html" && b.html) parts.push(b.html);
       else parts.push(`<p>${txt}</p>`);
     }
   }
@@ -280,34 +442,236 @@ function blocksToHtml(blocks = []) {
   return parts.join("");
 }
 
+function htmlToBlocks(html = "") {
+  if (!html || typeof html !== "string" || !html.trim()) return [];
+  const blocks = [];
+  const norm = normalizeDocHtmlForStorage(html);
+
+  // Match top-level structural elements in document order
+  const tokenRe = /<figure\b[^>]*>[\s\S]*?<\/figure>|<details\b[^>]*>[\s\S]*?<\/details>|<div\b[^>]*data-type=["'](?:columns|callout)["'][^>]*>[\s\S]*?<\/div>(?:\s*<\/div>)?|<pre\b[^>]*>[\s\S]*?<\/pre>|<blockquote\b[^>]*>[\s\S]*?<\/blockquote>|<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>|<li\b[^>]*>([\s\S]*?)<\/li>|<p\b[^>]*>([\s\S]*?)<\/p>|<img\b[^>]*>|<video\b[^>]*>[\s\S]*?<\/video>|<hr\s*\/?>/gi;
+
+  let m;
+  while ((m = tokenRe.exec(norm)) !== null) {
+    const full = m[0];
+    const lower = full.toLowerCase();
+
+    if (lower.startsWith("<figure")) {
+      const imgM = full.match(/<img\b[^>]*>/i);
+      const vidM = full.match(/<video\b[^>]*>/i);
+      const capM = full.match(/<figcaption[^>]*>([\s\S]*?)<\/figcaption>/i);
+      const caption = capM ? stripTags(capM[1]) : extractAttr(full, "data-caption");
+      if (vidM) {
+        const src = extractAttr(full, "data-src") || extractAttr(vidM[0], "src");
+        const poster = extractAttr(full, "data-poster") || extractAttr(vidM[0], "poster");
+        const attId = extractAttr(full, "data-attachment-id") || extractAttachmentIdFromUrl(src);
+        const posterAttId = extractAttr(full, "data-poster-attachment-id") || extractAttachmentIdFromUrl(poster);
+        blocks.push({
+          id: makeId("blk"),
+          type: "video",
+          src: attId ? `slate-att://${attId}` : src,
+          poster: posterAttId ? `slate-att://${posterAttId}` : poster,
+          caption,
+          attachment_id: attId || undefined,
+          poster_attachment_id: posterAttId || undefined,
+        });
+      } else if (imgM) {
+        const src = extractAttr(full, "data-src") || extractAttr(imgM[0], "src");
+        const alt = extractAttr(full, "data-alt") || extractAttr(imgM[0], "alt");
+        const attId = extractAttr(full, "data-attachment-id") || extractAttachmentIdFromUrl(src);
+        blocks.push({
+          id: makeId("blk"),
+          type: "image",
+          src: attId ? `slate-att://${attId}` : src,
+          alt,
+          caption,
+          attachment_id: attId || undefined,
+        });
+      }
+    } else if (lower.startsWith("<img")) {
+      const src = extractAttr(full, "src");
+      const alt = extractAttr(full, "alt");
+      const attId = extractAttr(full, "data-attachment-id") || extractAttachmentIdFromUrl(src);
+      blocks.push({
+        id: makeId("blk"),
+        type: "image",
+        src: attId ? `slate-att://${attId}` : src,
+        alt,
+        caption: extractAttr(full, "data-caption") || "",
+        attachment_id: attId || undefined,
+      });
+    } else if (lower.startsWith("<video")) {
+      const src = extractAttr(full, "src");
+      const poster = extractAttr(full, "poster");
+      const attId = extractAttr(full, "data-attachment-id") || extractAttachmentIdFromUrl(src);
+      const posterAttId = extractAttr(full, "data-poster-attachment-id") || extractAttachmentIdFromUrl(poster);
+      blocks.push({
+        id: makeId("blk"),
+        type: "video",
+        src: attId ? `slate-att://${attId}` : src,
+        poster: posterAttId ? `slate-att://${posterAttId}` : poster,
+        caption: extractAttr(full, "data-caption") || "",
+        attachment_id: attId || undefined,
+        poster_attachment_id: posterAttId || undefined,
+      });
+    } else if (lower.startsWith("<details")) {
+      const sumM = full.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i);
+      const summary = sumM ? stripTags(sumM[1]) : "Toggle";
+      const bodyPart = full.replace(/<summary[^>]*>[\s\S]*?<\/summary>/i, "").replace(/^<details[^>]*>|<\/details>$/gi, "");
+      blocks.push({ id: makeId("blk"), type: "toggle", summary, text: stripTags(bodyPart) });
+    } else if (lower.startsWith("<div") && /data-type=["']callout["']/i.test(full)) {
+      const tone = extractAttr(full, "data-tone") || "note";
+      blocks.push({ id: makeId("blk"), type: "callout", tone, text: stripTags(full) });
+    } else if (lower.startsWith("<div") && /data-type=["']columns["']/i.test(full)) {
+      blocks.push({ id: makeId("blk"), type: "columns", text: stripTags(full) });
+    } else if (lower.startsWith("<blockquote")) {
+      const txt = stripTags(full);
+      if (txt) blocks.push({ id: makeId("blk"), type: "callout", tone: "note", text: txt });
+    } else if (lower.startsWith("<pre")) {
+      blocks.push({ id: makeId("blk"), type: "code", text: stripTags(full) });
+    } else if (lower.startsWith("<hr")) {
+      blocks.push({ id: makeId("blk"), type: "divider", text: "" });
+    } else if (m[1]) {
+      const lvl = Number(m[1]);
+      const txt = stripTags(m[2]);
+      if (txt) blocks.push({ id: makeId("blk"), type: lvl === 1 ? "heading1" : lvl === 3 ? "heading3" : "heading2", text: txt });
+    } else if (lower.startsWith("<li")) {
+      const txt = stripTags(m[3] || "");
+      if (!txt) continue;
+      if (/data-type=["']taskItem["']/i.test(full)) {
+        const checked = /data-checked=["']true["']/i.test(full);
+        blocks.push({ id: makeId("blk"), type: "todo", checked, text: txt });
+      } else {
+        blocks.push({ id: makeId("blk"), type: "bullet", text: txt });
+      }
+    } else if (lower.startsWith("<p")) {
+      // Check if paragraph wraps a bare <img>
+      const imgInP = full.match(/<img\b[^>]*>/i);
+      if (imgInP) {
+        const src = extractAttr(imgInP[0], "src");
+        const alt = extractAttr(imgInP[0], "alt");
+        const attId = extractAttr(imgInP[0], "data-attachment-id") || extractAttachmentIdFromUrl(src);
+        blocks.push({
+          id: makeId("blk"),
+          type: "image",
+          src: attId ? `slate-att://${attId}` : src,
+          alt,
+          caption: "",
+          attachment_id: attId || undefined,
+        });
+      }
+      const txt = stripTags(m[4] || "");
+      if (txt) blocks.push({ id: makeId("blk"), type: "paragraph", text: txt });
+    }
+  }
+  return blocks;
+}
+
 function markdownToBlocks(md) {
   if (!md || typeof md !== "string") return [];
   const lines = md.split(/\r?\n/);
   const blocks = [];
+  let inCode = false;
+  let codeLines = [];
+
   for (const raw of lines) {
     const line = raw.trimEnd();
-    if (!line.trim()) continue;
-    if (line.startsWith("# ")) {
-      blocks.push({ id: makeId("blk"), type: "heading1", text: line.slice(2).trim() });
-    } else if (line.startsWith("## ") || line.startsWith("### ")) {
-      blocks.push({ id: makeId("blk"), type: "heading2", text: line.replace(/^#{2,3}\s+/, "").trim() });
-    } else if (/^[-*]\s+\[[ xX]\]\s+/.test(line)) {
-      const checked = /^[-*]\s+\[[xX]\]/.test(line);
+    if (line.trim().startsWith("```")) {
+      if (inCode) {
+        blocks.push({ id: makeId("blk"), type: "code", text: codeLines.join("\n") });
+        codeLines = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(raw);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    // Video markdown: !video[caption](src) or !video[caption](src|poster)
+    const vidMd = trimmed.match(/^!video\[([^\]]*)\]\(([^)\s|]+)(?:\|([^)\s]+))?\)$/);
+    if (vidMd) {
+      const caption = vidMd[1].trim();
+      const src = vidMd[2].trim();
+      const poster = (vidMd[3] || "").trim();
+      const attId = extractAttachmentIdFromUrl(src);
+      const posterAttId = extractAttachmentIdFromUrl(poster);
+      blocks.push({
+        id: makeId("blk"),
+        type: "video",
+        src: attId ? `slate-att://${attId}` : src,
+        poster: posterAttId ? `slate-att://${posterAttId}` : poster,
+        caption,
+        attachment_id: attId || undefined,
+        poster_attachment_id: posterAttId || undefined,
+      });
+      continue;
+    }
+
+    // Standard Markdown image: ![alt or caption](url "optional caption")
+    const imgMd = trimmed.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)$/);
+    if (imgMd) {
+      const alt = imgMd[1].trim();
+      const src = imgMd[2].trim();
+      const caption = (imgMd[3] || alt).trim();
+      const attId = extractAttachmentIdFromUrl(src);
+      blocks.push({
+        id: makeId("blk"),
+        type: "image",
+        src: attId ? `slate-att://${attId}` : src,
+        alt,
+        caption,
+        attachment_id: attId || undefined,
+      });
+      continue;
+    }
+
+    // Raw HTML <img> / <video> line in markdown
+    if (/^<img\b[^>]*>$/i.test(trimmed)) {
+      const src = extractAttr(trimmed, "src");
+      const alt = extractAttr(trimmed, "alt");
+      const attId = extractAttr(trimmed, "data-attachment-id") || extractAttachmentIdFromUrl(src);
+      blocks.push({
+        id: makeId("blk"),
+        type: "image",
+        src: attId ? `slate-att://${attId}` : src,
+        alt,
+        caption: extractAttr(trimmed, "data-caption") || alt,
+        attachment_id: attId || undefined,
+      });
+      continue;
+    }
+
+    if (trimmed.startsWith("# ")) {
+      blocks.push({ id: makeId("blk"), type: "heading1", text: trimmed.slice(2).trim() });
+    } else if (trimmed.startsWith("### ")) {
+      blocks.push({ id: makeId("blk"), type: "heading3", text: trimmed.slice(4).trim() });
+    } else if (trimmed.startsWith("## ")) {
+      blocks.push({ id: makeId("blk"), type: "heading2", text: trimmed.slice(3).trim() });
+    } else if (/^[-*]\s+\[[ xX]\]\s+/.test(trimmed)) {
+      const checked = /^[-*]\s+\[[xX]\]/.test(trimmed);
       blocks.push({
         id: makeId("blk"),
         type: "todo",
         checked,
-        text: line.replace(/^[-*]\s+\[[ xX]\]\s+/, "").trim(),
+        text: trimmed.replace(/^[-*]\s+\[[ xX]\]\s+/, "").trim(),
       });
-    } else if (/^[-*]\s+/.test(line)) {
-      blocks.push({ id: makeId("blk"), type: "bullet", text: line.replace(/^[-*]\s+/, "").trim() });
-    } else if (line.startsWith("> ")) {
-      blocks.push({ id: makeId("blk"), type: "callout", text: line.slice(2).trim() });
-    } else if (line === "---") {
+    } else if (/^[-*]\s+/.test(trimmed)) {
+      blocks.push({ id: makeId("blk"), type: "bullet", text: trimmed.replace(/^[-*]\s+/, "").trim() });
+    } else if (trimmed.startsWith("> ")) {
+      blocks.push({ id: makeId("blk"), type: "callout", tone: "note", text: trimmed.slice(2).trim() });
+    } else if (trimmed === "---") {
       blocks.push({ id: makeId("blk"), type: "divider", text: "" });
     } else {
-      blocks.push({ id: makeId("blk"), type: "paragraph", text: line });
+      blocks.push({ id: makeId("blk"), type: "paragraph", text: trimmed });
     }
+  }
+  if (inCode && codeLines.length) {
+    blocks.push({ id: makeId("blk"), type: "code", text: codeLines.join("\n") });
   }
   return blocks;
 }
@@ -372,6 +736,7 @@ function serializeDatabase(dbRow) {
     title: dbRow.title,
     icon: dbRow.icon,
     description: dbRow.description,
+    folder: dbRow.folder || "",
     kind: dbRow.kind || "table",
     columns: safeJsonParse(dbRow.columns_json, []),
     views: safeJsonParse(dbRow.views_json, []),
@@ -395,6 +760,7 @@ async function serializeAttachment(env, requestUrl, att) {
     external_url: att.external_url,
     uploaded_by: att.uploaded_by,
     created_at: att.created_at,
+    slate_ref: att.storage_backend === "external" ? (att.external_url || "") : `slate-att://${att.id}`,
     url: await buildMediaUrl(env, requestUrl, att),
   };
 }
@@ -431,6 +797,8 @@ function collectLinkedDocIds(props = {}) {
       for (const item of val) {
         if (typeof item === "string" && item.startsWith("row_")) ids.push(item);
       }
+    } else if (typeof val === "string" && val.startsWith("row_")) {
+      ids.push(val);
     }
   }
   return ids;
@@ -443,11 +811,44 @@ async function resolveLinkedDocsMap(env, docIds) {
   for (const batch of chunkArray(unique, D1_IN_CHUNK)) {
     const placeholders = batch.map(() => "?").join(",");
     const res = await env.DB.prepare(
-      `SELECT id, database_id, title, icon, approval_status, updated_at FROM rows WHERE id IN (${placeholders})`
+      `SELECT r.id, r.database_id, d.title as database_title, r.title, r.icon, r.approval_status, r.updated_at
+       FROM rows r LEFT JOIN databases d ON d.id = r.database_id
+       WHERE r.id IN (${placeholders})`
     ).bind(...batch).all();
     for (const r of res.results || []) map[r.id] = r;
   }
   return map;
+}
+
+async function resolveBacklinks(env, rowId) {
+  const res = await env.DB.prepare(
+    `SELECT r.id, r.database_id, r.title, r.icon, r.properties_json, d.title as database_title, d.columns_json
+     FROM rows r JOIN databases d ON d.id = r.database_id
+     WHERE r.id != ? AND r.properties_json LIKE ?
+     ORDER BY r.updated_at DESC LIMIT 80`
+  ).bind(rowId, `%${rowId}%`).all();
+  const out = [];
+  for (const r of res.results || []) {
+    const props = safeJsonParse(r.properties_json, {});
+    const cols = safeJsonParse(r.columns_json, []);
+    const colMap = new Map(cols.map((c) => [c.id, c.name]));
+    for (const [k, v] of Object.entries(props)) {
+      const matched = Array.isArray(v) ? v.includes(rowId) : v === rowId;
+      if (matched) {
+        out.push({
+          id: r.id,
+          database_id: r.database_id,
+          database_title: r.database_title,
+          title: r.title,
+          icon: r.icon,
+          column_id: k,
+          column_name: colMap.get(k) || k,
+        });
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 async function enrichRows(env, requestUrl, rows, databaseId = null) {
@@ -504,10 +905,21 @@ async function enrichRows(env, requestUrl, rows, databaseId = null) {
   for (const c of cmtRows) {
     cmtMap.set(c.row_id, Number(c.cnt));
   }
-  return rows.map((r) => ({
-    ...serializeRow(r, attMap.get(r.id) || [], cmtMap.get(r.id) || 0),
-    linked_docs: linkedMap,
-  }));
+  return await Promise.all(
+    rows.map(async (r) => {
+      const ser = serializeRow(r, attMap.get(r.id) || [], cmtMap.get(r.id) || 0);
+      if ((ser.doc_html && (ser.doc_html.includes("slate-att://") || ser.doc_html.includes("/api/media/file/"))) ||
+          (ser.blocks && ser.blocks.some((b) => b.type === "image" || b.type === "video"))) {
+        const resigned = await resignDocMedia(env, requestUrl, ser.doc_html, ser.blocks);
+        ser.doc_html = resigned.docHtml;
+        ser.blocks = resigned.blocks;
+      }
+      return {
+        ...ser,
+        linked_docs: linkedMap,
+      };
+    })
+  );
 }
 
 async function getFullRow(env, requestUrl, rowId) {
@@ -518,10 +930,11 @@ async function getFullRow(env, requestUrl, rowId) {
   ).bind(rowId).first();
   if (!row) return null;
 
-  const [attRes, cmtRes, subRes] = await Promise.all([
+  const [attRes, cmtRes, subRes, backlinks] = await Promise.all([
     env.DB.prepare(`SELECT * FROM attachments WHERE row_id = ? ORDER BY created_at ASC`).bind(rowId).all(),
     env.DB.prepare(`SELECT * FROM comments WHERE row_id = ? ORDER BY created_at ASC`).bind(rowId).all(),
     env.DB.prepare(`SELECT id, title, icon, approval_status, updated_at FROM rows WHERE parent_row_id = ? ORDER BY position ASC, created_at ASC`).bind(rowId).all(),
+    resolveBacklinks(env, rowId),
   ]);
 
   const attachments = await Promise.all(
@@ -531,11 +944,17 @@ async function getFullRow(env, requestUrl, rowId) {
     env,
     collectLinkedDocIds(safeJsonParse(row.properties_json, {}))
   );
+  const ser = serializeRow(row, attachments, (cmtRes.results || []).length);
+  const resigned = await resignDocMedia(env, requestUrl, ser.doc_html, ser.blocks);
+  ser.doc_html = resigned.docHtml;
+  ser.blocks = resigned.blocks;
+
   return {
-    ...serializeRow(row, attachments, (cmtRes.results || []).length),
+    ...ser,
     comments: cmtRes.results || [],
     subpages: subRes.results || [],
     linked_docs: linkedMap,
+    backlinks,
   };
 }
 
@@ -759,6 +1178,89 @@ function defaultViews() {
   ];
 }
 
+async function validateAndNormalizeProperties(env, dbRow, rawProps = {}, { persistOptions = true } = {}) {
+  const props = { ...(rawProps || {}) };
+  if (!dbRow) return { props, columnsChanged: false, columns: [] };
+  const columns = safeJsonParse(dbRow.columns_json, []);
+  let columnsChanged = false;
+
+  for (const col of columns) {
+    if (!(col.id in props)) continue;
+    const val = props[col.id];
+    if (val === undefined || val === null) continue;
+
+    if (col.type === "multi_select") {
+      let arr = [];
+      if (Array.isArray(val)) {
+        arr = val.map((x) => String(x || "").trim()).filter(Boolean);
+      } else if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed) {
+          arr = trimmed.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+        }
+      } else {
+        arr = [String(val).trim()].filter(Boolean);
+      }
+      const opts = Array.isArray(col.options) ? col.options : (col.options = []);
+      const normalized = [];
+      const seen = new Set();
+      for (const item of arr) {
+        const existingOpt = opts.find((o) => o.label.toLowerCase() === item.toLowerCase());
+        const canonical = existingOpt ? existingOpt.label : item;
+        if (!existingOpt && canonical.length <= 80 && !/[\r\n]/.test(canonical)) {
+          opts.push({ label: canonical, color: PILL_PALETTE[opts.length % PILL_PALETTE.length] });
+          columnsChanged = true;
+        }
+        if (!seen.has(canonical.toLowerCase())) {
+          seen.add(canonical.toLowerCase());
+          normalized.push(canonical);
+        }
+      }
+      props[col.id] = normalized;
+    } else if (col.type === "select") {
+      let str = "";
+      if (Array.isArray(val)) str = String(val[0] ?? "").trim();
+      else str = String(val).trim();
+      if (!str) {
+        props[col.id] = "";
+        continue;
+      }
+      const opts = Array.isArray(col.options) ? col.options : (col.options = []);
+      const existingOpt = opts.find((o) => o.label.toLowerCase() === str.toLowerCase());
+      if (existingOpt) {
+        props[col.id] = existingOpt.label;
+      } else {
+        const looksLikeProse = str.length > 80 || /[\r\n]/.test(str) || /\.\s+[A-Z]/.test(str);
+        if (opts.length > 0 && looksLikeProse) {
+          const allowed = opts.slice(0, 12).map((o) => o.label).join(", ");
+          throw {
+            status: 400,
+            message: `Invalid value for select column "${col.name}" (${col.id}): received free-form text instead of an option label. Allowed options: ${allowed}${opts.length > 12 ? " ..." : ""}`,
+          };
+        }
+        opts.push({ label: str, color: PILL_PALETTE[opts.length % PILL_PALETTE.length] });
+        columnsChanged = true;
+        props[col.id] = str;
+      }
+    } else if (col.type === "relation" || col.type === "doc") {
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        props[col.id] = trimmed ? trimmed.split(/[\s,]+/).filter(Boolean) : [];
+      } else if (Array.isArray(val)) {
+        props[col.id] = Array.from(new Set(val.map((x) => String(x || "").trim()).filter(Boolean)));
+      }
+    }
+  }
+
+  if (columnsChanged && persistOptions && dbRow.id) {
+    await env.DB.prepare(`UPDATE databases SET columns_json = ?, updated_at = datetime('now') WHERE id = ?`)
+      .bind(JSON.stringify(columns), dbRow.id)
+      .run();
+    dbRow.columns_json = JSON.stringify(columns);
+  }
+  return { props, columnsChanged, columns };
+}
+
 async function createRowDomain(env, requestUrl, databaseId, actor, body) {
   const db = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(databaseId).first();
   if (!db) throw { status: 404, message: "Table not found" };
@@ -767,32 +1269,38 @@ async function createRowDomain(env, requestUrl, databaseId, actor, body) {
   const title = (body.title || "Untitled").trim() || "Untitled";
   const icon = body.icon || "file-text";
   const parentRowId = body.parent_row_id || null;
-  const props = { ...(body.properties || {}) };
-  if (!props.owner) props.owner = actor.name;
+  const rawProps = { ...(body.properties || {}) };
+  if (!rawProps.owner) rawProps.owner = actor.name;
 
   let approvalStatus = body.approval_status || "none";
   if (body.submit_for_approval) {
     approvalStatus = "needs_approval";
-    props.status = "Needs Approval";
-  } else if (props.status === "Needs Approval") {
+    rawProps.status = "Needs Approval";
+  } else if (rawProps.status === "Needs Approval") {
     approvalStatus = "needs_approval";
-  } else if (props.status === "Approved") {
+  } else if (rawProps.status === "Approved") {
     approvalStatus = "approved";
   }
 
+  const { props } = await validateAndNormalizeProperties(env, db, rawProps);
+
   let blocks = Array.isArray(body.blocks) ? body.blocks : [];
-  if (!blocks.length && typeof body.markdown === "string") {
-    blocks = markdownToBlocks(body.markdown);
+  let docHtml = "";
+  if (typeof body.doc_html === "string" && body.doc_html.trim()) {
+    docHtml = normalizeDocHtmlForStorage(body.doc_html);
+    blocks = htmlToBlocks(docHtml);
+  } else if (typeof body.html === "string" && body.html.trim()) {
+    docHtml = normalizeDocHtmlForStorage(body.html);
+    blocks = htmlToBlocks(docHtml);
+  } else {
+    if (!blocks.length && typeof body.markdown === "string") {
+      blocks = markdownToBlocks(body.markdown);
+    }
+    if (!blocks.length && typeof body.script === "string") {
+      blocks = markdownToBlocks(body.script);
+    }
+    docHtml = normalizeDocHtmlForStorage(blocksToHtml(blocks));
   }
-  if (!blocks.length && typeof body.script === "string") {
-    blocks = markdownToBlocks(body.script);
-  }
-  const docHtml =
-    typeof body.doc_html === "string" && body.doc_html.trim()
-      ? body.doc_html
-      : typeof body.html === "string" && body.html.trim()
-      ? body.html
-      : blocksToHtml(blocks);
 
   const maxPos = await env.DB.prepare(
     `SELECT COALESCE(MAX(position), -1) as p FROM rows WHERE database_id = ?`
@@ -846,13 +1354,14 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body) {
   const existing = await env.DB.prepare(`SELECT * FROM rows WHERE id = ?`).bind(rowId).first();
   if (!existing) throw { status: 404, message: "Row not found" };
 
+  const db = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(existing.database_id).first();
   const currentProps = safeJsonParse(existing.properties_json, {});
-  const nextProps = body.properties ? { ...currentProps, ...body.properties } : currentProps;
+  const mergedProps = body.properties ? { ...currentProps, ...body.properties } : currentProps;
 
   let nextApproval = body.approval_status ?? existing.approval_status;
   if (body.submit_for_approval) {
     nextApproval = "needs_approval";
-    nextProps.status = "Needs Approval";
+    mergedProps.status = "Needs Approval";
   } else if (body.properties?.status === "Needs Approval") {
     nextApproval = "needs_approval";
   } else if (body.properties?.status === "Approved") {
@@ -861,21 +1370,27 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body) {
     nextApproval = "changes_requested";
   }
 
+  const { props: nextProps } = body.properties || body.submit_for_approval
+    ? await validateAndNormalizeProperties(env, db, mergedProps)
+    : { props: mergedProps };
+
   let nextBlocks = safeJsonParse(existing.blocks_json, []);
   let nextDocHtml = existing.doc_html || "";
   if (typeof body.doc_html === "string") {
-    nextDocHtml = body.doc_html;
+    nextDocHtml = normalizeDocHtmlForStorage(body.doc_html);
+    nextBlocks = htmlToBlocks(nextDocHtml);
   } else if (typeof body.html === "string") {
-    nextDocHtml = body.html;
+    nextDocHtml = normalizeDocHtmlForStorage(body.html);
+    nextBlocks = htmlToBlocks(nextDocHtml);
   } else if (Array.isArray(body.blocks)) {
     nextBlocks = body.blocks;
-    nextDocHtml = blocksToHtml(nextBlocks);
+    nextDocHtml = normalizeDocHtmlForStorage(blocksToHtml(nextBlocks));
   } else if (typeof body.markdown === "string") {
     nextBlocks = markdownToBlocks(body.markdown);
-    nextDocHtml = blocksToHtml(nextBlocks);
+    nextDocHtml = normalizeDocHtmlForStorage(blocksToHtml(nextBlocks));
   } else if (typeof body.script === "string") {
     nextBlocks = markdownToBlocks(body.script);
-    nextDocHtml = blocksToHtml(nextBlocks);
+    nextDocHtml = normalizeDocHtmlForStorage(blocksToHtml(nextBlocks));
   }
 
   const nextTitle = body.title !== undefined ? String(body.title) : existing.title;
@@ -962,6 +1477,7 @@ const VALID_COLUMN_TYPES = new Set([
   "checkbox",
   "media",
   "doc",
+  "relation",
 ]);
 
 const COLUMN_TYPE_ALIASES = {
@@ -1013,7 +1529,10 @@ const COLUMN_TYPE_ALIASES = {
   documents: "doc",
   docs: "doc",
   script: "doc",
-  relation: "doc",
+  reference: "relation",
+  ref: "relation",
+  link_row: "relation",
+  related: "relation",
 };
 
 const PILL_PALETTE = ["gray", "blue", "green", "amber", "purple", "red"];
@@ -1063,6 +1582,10 @@ function normalizeColumns(rawColumns) {
       : COLUMN_TYPE_ALIASES[rawType] || "text";
 
     const normalized = { id, name, type };
+    if (type === "relation") {
+      const relDb = col.relation_database_id || col.target_database_id || col.related_table_id || "";
+      if (relDb) normalized.relation_database_id = String(relDb).trim();
+    }
     if (Array.isArray(col.options)) {
       normalized.options = col.options
         .map((opt, oi) => {
@@ -1125,15 +1648,17 @@ async function createTableDomain(env, body) {
   const id = makeId("db");
   const cols = normalizeColumns(body.columns) || defaultColumnsForTemplate(body.template || "content");
   const views = normalizeViews(body.views, cols) || defaultViews();
+  const folder = String(body.folder || "").trim();
   const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(position), -1) as p FROM databases`).first();
   await env.DB.prepare(
-    `INSERT INTO databases (id, title, icon, description, columns_json, views_json, position)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO databases (id, title, icon, description, folder, columns_json, views_json, position)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
     id,
     String(body.title || "Untitled Table").trim() || "Untitled Table",
     body.icon || "table",
     String(body.description || ""),
+    folder,
     JSON.stringify(cols),
     JSON.stringify(views),
     Number(maxPos?.p ?? -1) + 1
@@ -1147,12 +1672,14 @@ async function updateTableDomain(env, databaseId, body) {
   if (!existing) throw { status: 404, message: "Table not found" };
   const nextCols = body.columns !== undefined ? normalizeColumns(body.columns) : safeJsonParse(existing.columns_json, []);
   const nextViews = body.views !== undefined ? normalizeViews(body.views, nextCols) : safeJsonParse(existing.views_json, []);
+  const nextFolder = body.folder !== undefined ? String(body.folder || "").trim() : (existing.folder || "");
   await env.DB.prepare(
-    `UPDATE databases SET title = ?, icon = ?, description = ?, columns_json = ?, views_json = ?, updated_at = datetime('now') WHERE id = ?`
+    `UPDATE databases SET title = ?, icon = ?, description = ?, folder = ?, columns_json = ?, views_json = ?, updated_at = datetime('now') WHERE id = ?`
   ).bind(
     body.title !== undefined ? String(body.title) : existing.title,
     body.icon !== undefined ? String(body.icon) : existing.icon,
     body.description !== undefined ? String(body.description) : existing.description,
+    nextFolder,
     JSON.stringify(nextCols),
     JSON.stringify(nextViews),
     databaseId
@@ -1377,7 +1904,7 @@ async function groupDatabaseRowsDomain(env, requestUrl, databaseId, groupByCol, 
 }
 
 async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, returnFullRows = false) {
-  const db = await env.DB.prepare(`SELECT id FROM databases WHERE id = ?`).bind(databaseId).first();
+  const db = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(databaseId).first();
   if (!db) throw { status: 404, message: "Table not found" };
   if (!Array.isArray(items) || items.length === 0) {
     throw { status: 400, message: "rows must be a non-empty array of row objects" };
@@ -1393,6 +1920,7 @@ async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, 
 
   const stmts = [];
   const summary = [];
+  let anyColumnsChanged = false;
 
   for (const body of items) {
     if (!body || typeof body !== "object") continue;
@@ -1400,32 +1928,43 @@ async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, 
     const title = (String(body.title || "Untitled")).trim() || "Untitled";
     const icon = body.icon || "file-text";
     const parentRowId = body.parent_row_id || null;
-    const props = { ...(body.properties || {}) };
-    if (!props.owner) props.owner = actor.name;
+    const rawProps = { ...(body.properties || {}) };
+    if (!rawProps.owner) rawProps.owner = actor.name;
 
     let approvalStatus = body.approval_status || "none";
     if (body.submit_for_approval) {
       approvalStatus = "needs_approval";
-      props.status = "Needs Approval";
-    } else if (props.status === "Needs Approval") {
+      rawProps.status = "Needs Approval";
+    } else if (rawProps.status === "Needs Approval") {
       approvalStatus = "needs_approval";
-    } else if (props.status === "Approved") {
+    } else if (rawProps.status === "Approved") {
       approvalStatus = "approved";
     }
 
+    const normRes = await validateAndNormalizeProperties(env, db, rawProps, { persistOptions: false });
+    const props = normRes.props;
+    if (normRes.columnsChanged) {
+      anyColumnsChanged = true;
+      db.columns_json = JSON.stringify(normRes.columns);
+    }
+
     let blocks = Array.isArray(body.blocks) ? body.blocks : [];
-    if (!blocks.length && typeof body.markdown === "string") {
-      blocks = markdownToBlocks(body.markdown);
+    let docHtml = "";
+    if (typeof body.doc_html === "string" && body.doc_html.trim()) {
+      docHtml = normalizeDocHtmlForStorage(body.doc_html);
+      blocks = htmlToBlocks(docHtml);
+    } else if (typeof body.html === "string" && body.html.trim()) {
+      docHtml = normalizeDocHtmlForStorage(body.html);
+      blocks = htmlToBlocks(docHtml);
+    } else {
+      if (!blocks.length && typeof body.markdown === "string") {
+        blocks = markdownToBlocks(body.markdown);
+      }
+      if (!blocks.length && typeof body.script === "string") {
+        blocks = markdownToBlocks(body.script);
+      }
+      docHtml = normalizeDocHtmlForStorage(blocksToHtml(blocks));
     }
-    if (!blocks.length && typeof body.script === "string") {
-      blocks = markdownToBlocks(body.script);
-    }
-    const docHtml =
-      typeof body.doc_html === "string" && body.doc_html.trim()
-        ? body.doc_html
-        : typeof body.html === "string" && body.html.trim()
-        ? body.html
-        : blocksToHtml(blocks);
 
     const pos = nextPos++;
     stmts.push(
@@ -1478,6 +2017,13 @@ async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, 
     summary.push({ id, title, position: pos, approval_status: approvalStatus });
   }
 
+  if (anyColumnsChanged) {
+    stmts.push(
+      env.DB.prepare(`UPDATE databases SET columns_json = ?, updated_at = datetime('now') WHERE id = ?`)
+        .bind(db.columns_json, databaseId)
+    );
+  }
+
   if (stmts.length > 0) {
     await env.DB.batch(stmts);
   }
@@ -1501,27 +2047,34 @@ async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, 
 const MCP_TOOLS = [
   {
     name: "list_tables",
-    description: "List all Notion-style databases/tables in the Slate workspace along with their column definitions, views, row counts, and IDs.",
-    inputSchema: { type: "object", properties: {} },
+    description: "List all Notion-style databases/tables in the Slate workspace along with their folder, column definitions, views, row counts, and IDs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        folder: { type: "string", description: "Optional folder name filter (case-insensitive)" },
+      },
+    },
   },
   {
     name: "create_table",
-    description: "Create a new custom Notion-style table/database with custom columns, select/status stages, and views. Supported column types: text, number, select, multi_select, person, url, date, checkbox, media, doc.",
+    description: "Create a new custom Notion-style table/database with custom columns, folder grouping, select/status stages, relations, and views. Supported column types: text, number, select, multi_select, person, url, date, checkbox, media, doc, relation.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Table title" },
         description: { type: "string", description: "Optional subtitle" },
+        folder: { type: "string", description: "Optional sidebar folder/group name (e.g. 'D2C Brand Breakdowns', 'SaaS Brand Breakdowns')" },
         icon: { type: "string", description: "Icon name (table, film, file-text, lightbulb, bot, video, sparkles, folder)" },
         columns: {
           type: "array",
-          description: "Custom column definitions. Each item needs name and type (id is auto-generated if omitted). Select/multi_select options can be strings or { label, color } objects.",
+          description: "Custom column definitions. Each item needs name and type (id is auto-generated if omitted). Select/multi_select options can be strings or { label, color } objects. Relation columns accept relation_database_id.",
           items: {
             type: "object",
             properties: {
               id: { type: "string", description: "Machine-safe slug (e.g. 'platform', 'severity')" },
               name: { type: "string", description: "Display header name" },
-              type: { type: "string", description: "text | number | select | multi_select | person | url | date | checkbox | media | doc" },
+              type: { type: "string", description: "text | number | select | multi_select | person | url | date | checkbox | media | doc | relation" },
+              relation_database_id: { type: "string", description: "Optional target database_id for relation columns" },
               options: {
                 type: "array",
                 description: "For select / multi_select columns: array of strings or { label, color } objects (colors: gray, blue, green, amber, purple, red)",
@@ -1549,13 +2102,14 @@ const MCP_TOOLS = [
   },
   {
     name: "update_table",
-    description: "Update an existing table's title, description, icon, columns, or saved views.",
+    description: "Update an existing table's title, description, folder, icon, columns, or saved views.",
     inputSchema: {
       type: "object",
       properties: {
         database_id: { type: "string", description: "Target table ID" },
         title: { type: "string" },
         description: { type: "string" },
+        folder: { type: "string", description: "Folder/group name (empty string removes from folder)" },
         icon: { type: "string" },
         columns: { type: "array", description: "Replacement column definitions array" },
         views: { type: "array", description: "Replacement views array" },
@@ -1776,7 +2330,12 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
         `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id AND r.parent_row_id IS NULL) as row_count
          FROM databases d ORDER BY d.position ASC, d.created_at ASC`
       ).all();
-      return (res.results || []).map(serializeDatabase);
+      let tables = (res.results || []).map(serializeDatabase);
+      if (args.folder !== undefined && args.folder !== null && String(args.folder).trim() !== "") {
+        const f = String(args.folder).trim().toLowerCase();
+        tables = tables.filter((t) => (t.folder || "").toLowerCase() === f);
+      }
+      return tables;
     }
     case "create_table": {
       return await createTableDomain(env, args);
@@ -2669,6 +3228,30 @@ export default {
         ).all();
         const rows = await enrichRows(env, request.url, res.results || []);
         return jsonResponse(request, { items: rows });
+      }
+
+      if (path === "/api/rows/lookup" && method === "GET") {
+        const dbId = (url.searchParams.get("database_id") || "").trim();
+        const q = (url.searchParams.get("q") || "").trim();
+        const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get("limit") || "30", 10) || 30));
+        let sql = `SELECT r.id, r.database_id, r.title, r.icon, r.approval_status, r.updated_at, d.title as database_title
+                   FROM rows r JOIN databases d ON d.id = r.database_id
+                   WHERE r.parent_row_id IS NULL`;
+        const binds = [];
+        if (dbId) {
+          sql += ` AND r.database_id = ?`;
+          binds.push(dbId);
+        } else {
+          sql += ` AND COALESCE(d.kind, 'table') = 'table'`;
+        }
+        if (q) {
+          sql += ` AND r.title LIKE ?`;
+          binds.push(`%${q}%`);
+        }
+        sql += ` ORDER BY r.updated_at DESC LIMIT ?`;
+        binds.push(limit);
+        const res = await env.DB.prepare(sql).bind(...binds).all();
+        return jsonResponse(request, { rows: res.results || [] });
       }
 
       if (path === "/api/search" && method === "GET") {

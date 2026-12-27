@@ -76,6 +76,7 @@ export const api = {
     title: string;
     icon?: string;
     description?: string;
+    folder?: string;
     columns?: ColumnDef[];
     views?: ViewDef[];
     template?: string;
@@ -90,6 +91,7 @@ export const api = {
       title: string;
       icon: string;
       description: string;
+      folder: string;
       columns: ColumnDef[];
       views: ViewDef[];
     }>
@@ -238,6 +240,24 @@ export const api = {
     }),
 
   // Search & Approvals
+  lookupRows: (opts: { database_id?: string; q?: string; limit?: number } = {}) => {
+    const p = new URLSearchParams();
+    if (opts.database_id) p.set("database_id", opts.database_id);
+    if (opts.q) p.set("q", opts.q);
+    if (opts.limit) p.set("limit", String(opts.limit));
+    const qs = p.toString();
+    return request<{
+      rows: Array<{
+        id: string;
+        database_id: string;
+        database_title: string;
+        title: string;
+        icon: string;
+        approval_status: string;
+        updated_at: string;
+      }>;
+    }>(`/api/rows/lookup${qs ? `?${qs}` : ""}`);
+  },
   listApprovals: () => request<{ items: RowItem[] }>("/api/approvals"),
   search: (q: string) =>
     request<{

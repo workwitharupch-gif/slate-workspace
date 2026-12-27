@@ -239,7 +239,7 @@ export function GalleryView({
                     src={img.url}
                     alt={img.filename}
                     loading="lazy"
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover object-top"
                   />
                 ) : vid ? (
                   <>
