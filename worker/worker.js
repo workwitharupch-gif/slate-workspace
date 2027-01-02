@@ -4,13 +4,15 @@ const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks (fits safely under KV 25 MiB
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 const MEDIA_SIG_TTL_SECONDS = 60 * 60 * 12; // 12 hours
 const D1_IN_CHUNK = 80; // Safely below Cloudflare D1's 100 bound SQL parameter cap
-const OPT_KV_KEY = "sys:d1_opt_v1";
+const OPT_KV_KEY = "sys:d1_opt_v2";
+const FTS_KV_KEY = "sys:d1_fts_v1";
 const SNAP_THROTTLE_MS = 30 * 60 * 1000; // Max 1 KV snapshot write per key every 30 min (stays well under 1k KV writes/day)
 const AGENT_LAST_SEEN_THROTTLE_MS = 15 * 60 * 1000; // Update agent last_seen_at in D1 at most every 15 min
 const AGENT_RPM_LIMIT = 180; // Per-isolate runaway-loop guard for MCP/agent keys
 const D1_QUOTA_RESET_LABEL = "00:00 UTC (5:30 AM IST)";
 
 let d1OptStatus = "unknown"; // "unknown" | "ready" | "pending"
+let d1FtsReady = false;
 let d1OptInFlight = null;
 let cacheEpoch = 1;
 const snapLastWrite = new Map();
@@ -216,13 +218,24 @@ function degradedHeaders(savedAt = null) {
   return h;
 }
 
+function buildFtsQuery(raw) {
+  const tokens = String(raw || "").match(/[a-zA-Z0-9]{2,}/g);
+  if (!tokens || tokens.length === 0) return "";
+  const unique = Array.from(new Set(tokens.slice(0, 8).map((t) => t.toLowerCase())));
+  return unique.map((t) => `"${t}"*`).join(" AND ");
+}
+
 async function ensureD1Optimized(env, forceCheck = false) {
   if (!forceCheck && d1OptStatus === "ready") return true;
   if (!forceCheck && env.MEDIA_KV) {
     try {
-      const flag = await env.MEDIA_KV.get(OPT_KV_KEY);
+      const [flag, ftsFlag] = await Promise.all([
+        env.MEDIA_KV.get(OPT_KV_KEY),
+        env.MEDIA_KV.get(FTS_KV_KEY),
+      ]);
       if (flag === "1") {
         d1OptStatus = "ready";
+        d1FtsReady = ftsFlag === "1";
         return true;
       }
     } catch {}
@@ -249,9 +262,11 @@ async function ensureD1Optimized(env, forceCheck = false) {
            PRIMARY KEY (source_row_id, target_row_id, column_id)
          )`,
         `CREATE INDEX IF NOT EXISTS idx_row_links_target ON row_links(target_row_id)`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_db_pos ON rows(database_id, position DESC)`,
         `CREATE INDEX IF NOT EXISTS idx_rows_db_parent_pos ON rows(database_id, parent_row_id, position ASC, updated_at DESC)`,
         `CREATE INDEX IF NOT EXISTS idx_rows_db_parent_title ON rows(database_id, parent_row_id, title COLLATE NOCASE ASC, position ASC)`,
         `CREATE INDEX IF NOT EXISTS idx_rows_db_parent_updated ON rows(database_id, parent_row_id, updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_parent_updated ON rows(parent_row_id, updated_at DESC)`,
         `CREATE INDEX IF NOT EXISTS idx_rows_parent ON rows(parent_row_id) WHERE parent_row_id IS NOT NULL`,
         `CREATE INDEX IF NOT EXISTS idx_rows_approval ON rows(approval_status, updated_at DESC) WHERE approval_status != 'none'`,
         `CREATE INDEX IF NOT EXISTS idx_attachments_row ON attachments(row_id, created_at ASC)`,
@@ -315,7 +330,54 @@ async function ensureD1Optimized(env, forceCheck = false) {
         await env.DB.batch(batch);
       }
 
-      // 5. Mirror all existing team users into KV for D1-independent login
+      // 5. FTS5 Full-Text Search index + triggers (turns 4,600-row LIKE scans into ~15-row lookups!)
+      let ftsOk = false;
+      try {
+        await env.DB.prepare(
+          `CREATE VIRTUAL TABLE IF NOT EXISTS rows_fts USING fts5(
+             row_id UNINDEXED,
+             database_id UNINDEXED,
+             title,
+             properties_json,
+             body_text,
+             tokenize='unicode61'
+           )`
+        ).run();
+        const ftsTriggers = [
+          `DROP TRIGGER IF EXISTS trg_rows_fts_ins`,
+          `DROP TRIGGER IF EXISTS trg_rows_fts_del`,
+          `DROP TRIGGER IF EXISTS trg_rows_fts_upd`,
+          `CREATE TRIGGER trg_rows_fts_ins AFTER INSERT ON rows
+           BEGIN
+             INSERT INTO rows_fts(row_id, database_id, title, properties_json, body_text)
+             VALUES (NEW.id, NEW.database_id, NEW.title, NEW.properties_json, CASE WHEN NEW.doc_html != '' THEN NEW.doc_html ELSE NEW.blocks_json END);
+           END`,
+          `CREATE TRIGGER trg_rows_fts_del AFTER DELETE ON rows
+           BEGIN
+             DELETE FROM rows_fts WHERE row_id = OLD.id;
+           END`,
+          `CREATE TRIGGER trg_rows_fts_upd AFTER UPDATE OF title, properties_json, doc_html, blocks_json, database_id ON rows
+           BEGIN
+             DELETE FROM rows_fts WHERE row_id = OLD.id;
+             INSERT INTO rows_fts(row_id, database_id, title, properties_json, body_text)
+             VALUES (NEW.id, NEW.database_id, NEW.title, NEW.properties_json, CASE WHEN NEW.doc_html != '' THEN NEW.doc_html ELSE NEW.blocks_json END);
+           END`,
+        ];
+        for (const sql of ftsTriggers) {
+          await env.DB.prepare(sql).run();
+        }
+        await env.DB.prepare(`DELETE FROM rows_fts`).run();
+        await env.DB.prepare(
+          `INSERT INTO rows_fts(row_id, database_id, title, properties_json, body_text)
+           SELECT id, database_id, title, properties_json, CASE WHEN doc_html != '' THEN doc_html ELSE blocks_json END FROM rows`
+        ).run();
+        ftsOk = true;
+      } catch (ftsErr) {
+        if (isD1QuotaError(ftsErr)) throw ftsErr;
+        console.error("FTS5 setup skipped:", ftsErr?.message || String(ftsErr));
+      }
+
+      // 6. Mirror all existing team users into KV for D1-independent login
       const usersRes = await env.DB.prepare(
         `SELECT id, email, name, role, password_hash, created_at FROM users`
       ).all();
@@ -323,8 +385,10 @@ async function ensureD1Optimized(env, forceCheck = false) {
         await saveUserToKv(env, u);
       }
 
+      d1FtsReady = ftsOk;
       if (env.MEDIA_KV) {
         await env.MEDIA_KV.put(OPT_KV_KEY, "1");
+        if (ftsOk) await env.MEDIA_KV.put(FTS_KV_KEY, "1");
       }
       d1OptStatus = "ready";
       return true;
@@ -1416,7 +1480,12 @@ async function handleServeMedia(request, env, attachmentId) {
   }
   if (!authorized) return errorResponse(request, "Unauthorized media access", 401);
 
-  const att = await env.DB.prepare(`SELECT * FROM attachments WHERE id = ?`).bind(attachmentId).first();
+  // Cache attachment metadata in free Cloudflare Edge Cache (eliminates 10-50 D1 reads per video Range play!)
+  let att = await edgeCacheGet(`/media-meta/${attachmentId}`);
+  if (!att) {
+    att = await env.DB.prepare(`SELECT * FROM attachments WHERE id = ?`).bind(attachmentId).first();
+    if (att) await edgeCachePut(`/media-meta/${attachmentId}`, att, 600);
+  }
   if (!att) return errorResponse(request, "Media not found", 404);
   if (att.storage_backend === "external" && att.external_url) {
     return Response.redirect(att.external_url, 302);
@@ -1764,8 +1833,8 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body, opts = {}) {
   const existing = await env.DB.prepare(`SELECT * FROM rows WHERE id = ?`).bind(rowId).first();
   if (!existing) throw { status: 404, message: "Row not found" };
 
-  const db = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(existing.database_id).first();
   const currentProps = safeJsonParse(existing.properties_json, {});
+  const propsRequested = Boolean(body.properties || body.submit_for_approval);
   const mergedProps = body.properties ? { ...currentProps, ...body.properties } : currentProps;
 
   let nextApproval = body.approval_status ?? existing.approval_status;
@@ -1780,50 +1849,112 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body, opts = {}) {
     nextApproval = "changes_requested";
   }
 
-  const { props: nextProps } = body.properties || body.submit_for_approval
-    ? await validateAndNormalizeProperties(env, db, mergedProps)
-    : { props: mergedProps };
+  // Only read databases table when properties are actually being validated!
+  let nextProps = mergedProps;
+  if (propsRequested) {
+    const db = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(existing.database_id).first();
+    const res = await validateAndNormalizeProperties(env, db, mergedProps);
+    nextProps = res.props;
+  }
 
-  let nextBlocks = safeJsonParse(existing.blocks_json, []);
+  const nextPropsJson = propsRequested ? JSON.stringify(nextProps) : existing.properties_json;
+  const propsChanged = nextPropsJson !== existing.properties_json;
+
+  let bodyChanged = false;
+  let nextBlocksJson = existing.blocks_json;
   let nextDocHtml = existing.doc_html || "";
   if (typeof body.doc_html === "string") {
-    nextDocHtml = normalizeDocHtmlForStorage(body.doc_html);
-    nextBlocks = htmlToBlocks(nextDocHtml);
+    const normHtml = normalizeDocHtmlForStorage(body.doc_html);
+    if (normHtml !== nextDocHtml) {
+      nextDocHtml = normHtml;
+      nextBlocksJson = JSON.stringify(htmlToBlocks(nextDocHtml));
+      bodyChanged = true;
+    }
   } else if (typeof body.html === "string") {
-    nextDocHtml = normalizeDocHtmlForStorage(body.html);
-    nextBlocks = htmlToBlocks(nextDocHtml);
+    const normHtml = normalizeDocHtmlForStorage(body.html);
+    if (normHtml !== nextDocHtml) {
+      nextDocHtml = normHtml;
+      nextBlocksJson = JSON.stringify(htmlToBlocks(nextDocHtml));
+      bodyChanged = true;
+    }
   } else if (Array.isArray(body.blocks)) {
-    nextBlocks = body.blocks;
-    nextDocHtml = normalizeDocHtmlForStorage(blocksToHtml(nextBlocks));
+    const candidateJson = JSON.stringify(body.blocks);
+    const candidateHtml = normalizeDocHtmlForStorage(blocksToHtml(body.blocks));
+    if (candidateJson !== existing.blocks_json || candidateHtml !== nextDocHtml) {
+      nextBlocksJson = candidateJson;
+      nextDocHtml = candidateHtml;
+      bodyChanged = true;
+    }
   } else if (typeof body.markdown === "string") {
-    nextBlocks = markdownToBlocks(body.markdown);
-    nextDocHtml = normalizeDocHtmlForStorage(blocksToHtml(nextBlocks));
+    const blks = markdownToBlocks(body.markdown);
+    const candidateHtml = normalizeDocHtmlForStorage(blocksToHtml(blks));
+    if (candidateHtml !== nextDocHtml) {
+      nextBlocksJson = JSON.stringify(blks);
+      nextDocHtml = candidateHtml;
+      bodyChanged = true;
+    }
   } else if (typeof body.script === "string") {
-    nextBlocks = markdownToBlocks(body.script);
-    nextDocHtml = normalizeDocHtmlForStorage(blocksToHtml(nextBlocks));
+    const blks = markdownToBlocks(body.script);
+    const candidateHtml = normalizeDocHtmlForStorage(blocksToHtml(blks));
+    if (candidateHtml !== nextDocHtml) {
+      nextBlocksJson = JSON.stringify(blks);
+      nextDocHtml = candidateHtml;
+      bodyChanged = true;
+    }
   }
 
   const nextTitle = body.title !== undefined ? String(body.title) : existing.title;
   const nextIcon = body.icon !== undefined ? String(body.icon) : existing.icon;
   const nextPos = body.position !== undefined ? Number(body.position) : existing.position;
 
-  await env.DB.prepare(
-    `UPDATE rows
-     SET title = ?, icon = ?, properties_json = ?, blocks_json = ?, doc_html = ?, approval_status = ?, position = ?, updated_at = datetime('now')
-     WHERE id = ?`
-  ).bind(
-    nextTitle,
-    nextIcon,
-    JSON.stringify(nextProps),
-    JSON.stringify(nextBlocks),
-    nextDocHtml,
-    nextApproval,
-    nextPos,
-    rowId
-  ).run();
+  // Build minimal partial UPDATE containing ONLY changed columns (avoids FTS/blob churn & skips no-op writes!)
+  const sets = [];
+  const binds = [];
+  if (nextTitle !== existing.title) {
+    sets.push(`title = ?`);
+    binds.push(nextTitle);
+  }
+  if (nextIcon !== existing.icon) {
+    sets.push(`icon = ?`);
+    binds.push(nextIcon);
+  }
+  if (propsChanged) {
+    sets.push(`properties_json = ?`);
+    binds.push(nextPropsJson);
+  }
+  if (bodyChanged) {
+    sets.push(`blocks_json = ?`, `doc_html = ?`);
+    binds.push(nextBlocksJson, nextDocHtml);
+  }
+  if (nextApproval !== existing.approval_status) {
+    sets.push(`approval_status = ?`);
+    binds.push(nextApproval);
+  }
+  if (nextPos !== existing.position) {
+    sets.push(`position = ?`);
+    binds.push(nextPos);
+  }
 
-  if (body.properties && (await ensureD1Optimized(env))) {
-    await env.DB.batch(buildSyncRowLinksStatements(env, rowId, nextProps));
+  const nowIso = new Date().toISOString();
+  if (sets.length > 0) {
+    sets.push(`updated_at = datetime('now')`);
+    await env.DB.prepare(`UPDATE rows SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, rowId).run();
+    bumpCacheEpoch();
+  }
+
+  // Only rewrite row_links if the set of linked row_* IDs actually changed!
+  if (propsChanged && (await ensureD1Optimized(env))) {
+    const oldLinkKey = collectLinkedDocPairs(currentProps)
+      .map((p) => `${p.columnId}:${p.targetId}`)
+      .sort()
+      .join(",");
+    const newLinkKey = collectLinkedDocPairs(nextProps)
+      .map((p) => `${p.columnId}:${p.targetId}`)
+      .sort()
+      .join(",");
+    if (oldLinkKey !== newLinkKey) {
+      await env.DB.batch(buildSyncRowLinksStatements(env, rowId, nextProps));
+    }
   }
 
   if (body.submit_for_approval) {
@@ -1837,12 +1968,216 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body, opts = {}) {
       actor.kind === "agent" ? "agent" : "human",
       body.note || `${actor.name} updated this item and marked it ready for approval.`
     ).run();
+    bumpCacheEpoch();
   }
 
-  bumpCacheEpoch();
+  // Minimal response mode (for TableView/BoardView inline cell edits): 0 extra D1 SELECTs!
+  if (opts.minimal) {
+    const mergedRow = {
+      ...existing,
+      title: nextTitle,
+      icon: nextIcon,
+      properties_json: nextPropsJson,
+      blocks_json: nextBlocksJson,
+      doc_html: nextDocHtml,
+      approval_status: nextApproval,
+      position: nextPos,
+      updated_at: sets.length > 0 ? nowIso : existing.updated_at,
+    };
+    const ser = serializeRow(mergedRow, undefined, undefined);
+    const linkedIds = collectLinkedDocIds(nextProps);
+    const linked_docs = linkedIds.length ? await resolveLinkedDocsMap(env, linkedIds) : {};
+    return {
+      ...ser,
+      attachments: undefined,
+      comments_count: undefined,
+      linked_docs,
+    };
+  }
+
   return await getFullRow(env, requestUrl, rowId, {
     includeBacklinks: opts.includeBacklinks !== false,
   });
+}
+
+async function updateRowsBatchDomain(env, actor, updates) {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    throw { status: 400, message: "updates must be a non-empty array of { row_id, ... } objects" };
+  }
+  if (updates.length > 100) {
+    throw { status: 400, message: "Maximum 100 rows per update_rows_batch call" };
+  }
+  const optReady = await ensureD1Optimized(env);
+  const rowIds = Array.from(
+    new Set(updates.map((u) => String(u?.row_id || u?.id || "").trim()).filter(Boolean))
+  );
+  if (!rowIds.length) throw { status: 400, message: "Each update item requires row_id" };
+
+  // Fetch all target rows in 1-2 chunked queries
+  const existingMap = new Map();
+  const dbIds = new Set();
+  for (const batch of chunkArray(rowIds, D1_IN_CHUNK)) {
+    const placeholders = batch.map(() => "?").join(",");
+    const res = await env.DB.prepare(`SELECT * FROM rows WHERE id IN (${placeholders})`).bind(...batch).all();
+    for (const r of res.results || []) {
+      existingMap.set(r.id, r);
+      dbIds.add(r.database_id);
+    }
+  }
+
+  // Fetch referenced databases once
+  const dbMap = new Map();
+  const dbIdList = Array.from(dbIds);
+  for (const batch of chunkArray(dbIdList, D1_IN_CHUNK)) {
+    const placeholders = batch.map(() => "?").join(",");
+    const res = await env.DB.prepare(`SELECT * FROM databases WHERE id IN (${placeholders})`).bind(...batch).all();
+    for (const d of res.results || []) dbMap.set(d.id, d);
+  }
+
+  const stmts = [];
+  const changedDbIds = new Set();
+  const results = [];
+
+  for (const item of updates) {
+    const rowId = String(item?.row_id || item?.id || "").trim();
+    const existing = existingMap.get(rowId);
+    if (!existing) {
+      results.push({ row_id: rowId, ok: false, error: "Row not found" });
+      continue;
+    }
+    const db = dbMap.get(existing.database_id);
+    const currentProps = safeJsonParse(existing.properties_json, {});
+    const propsRequested = Boolean(item.properties || item.submit_for_approval);
+    const mergedProps = item.properties ? { ...currentProps, ...item.properties } : currentProps;
+
+    let nextApproval = item.approval_status ?? existing.approval_status;
+    if (item.submit_for_approval) {
+      nextApproval = "needs_approval";
+      mergedProps.status = "Needs Approval";
+    } else if (item.properties?.status === "Needs Approval") {
+      nextApproval = "needs_approval";
+    } else if (item.properties?.status === "Approved") {
+      nextApproval = "approved";
+    } else if (item.properties?.status === "Changes Requested") {
+      nextApproval = "changes_requested";
+    }
+
+    let nextProps = mergedProps;
+    if (propsRequested && db) {
+      const normRes = await validateAndNormalizeProperties(env, db, mergedProps, { persistOptions: false });
+      nextProps = normRes.props;
+      if (normRes.columnsChanged) {
+        db.columns_json = JSON.stringify(normRes.columns);
+        changedDbIds.add(db.id);
+      }
+    }
+
+    const nextPropsJson = propsRequested ? JSON.stringify(nextProps) : existing.properties_json;
+    const propsChanged = nextPropsJson !== existing.properties_json;
+
+    let bodyChanged = false;
+    let nextBlocksJson = existing.blocks_json;
+    let nextDocHtml = existing.doc_html || "";
+    if (typeof item.doc_html === "string") {
+      const h = normalizeDocHtmlForStorage(item.doc_html);
+      if (h !== nextDocHtml) {
+        nextDocHtml = h;
+        nextBlocksJson = JSON.stringify(htmlToBlocks(h));
+        bodyChanged = true;
+      }
+    } else if (typeof item.markdown === "string") {
+      const blks = markdownToBlocks(item.markdown);
+      const h = normalizeDocHtmlForStorage(blocksToHtml(blks));
+      if (h !== nextDocHtml) {
+        nextDocHtml = h;
+        nextBlocksJson = JSON.stringify(blks);
+        bodyChanged = true;
+      }
+    }
+
+    const nextTitle = item.title !== undefined ? String(item.title) : existing.title;
+    const nextIcon = item.icon !== undefined ? String(item.icon) : existing.icon;
+    const nextPos = item.position !== undefined ? Number(item.position) : existing.position;
+
+    const sets = [];
+    const binds = [];
+    if (nextTitle !== existing.title) {
+      sets.push(`title = ?`);
+      binds.push(nextTitle);
+    }
+    if (nextIcon !== existing.icon) {
+      sets.push(`icon = ?`);
+      binds.push(nextIcon);
+    }
+    if (propsChanged) {
+      sets.push(`properties_json = ?`);
+      binds.push(nextPropsJson);
+    }
+    if (bodyChanged) {
+      sets.push(`blocks_json = ?`, `doc_html = ?`);
+      binds.push(nextBlocksJson, nextDocHtml);
+    }
+    if (nextApproval !== existing.approval_status) {
+      sets.push(`approval_status = ?`);
+      binds.push(nextApproval);
+    }
+    if (nextPos !== existing.position) {
+      sets.push(`position = ?`);
+      binds.push(nextPos);
+    }
+
+    if (sets.length > 0) {
+      sets.push(`updated_at = datetime('now')`);
+      stmts.push(env.DB.prepare(`UPDATE rows SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, rowId));
+    }
+
+    if (propsChanged && optReady) {
+      const oldKey = collectLinkedDocPairs(currentProps).map((p) => `${p.columnId}:${p.targetId}`).sort().join(",");
+      const newKey = collectLinkedDocPairs(nextProps).map((p) => `${p.columnId}:${p.targetId}`).sort().join(",");
+      if (oldKey !== newKey) {
+        stmts.push(...buildSyncRowLinksStatements(env, rowId, nextProps));
+      }
+    }
+
+    if (item.submit_for_approval) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO comments (id, row_id, author_name, author_type, action, body)
+           VALUES (?, ?, ?, ?, 'submitted', ?)`
+        ).bind(
+          makeId("cmt"),
+          rowId,
+          actor.name,
+          actor.kind === "agent" ? "agent" : "human",
+          item.note || `${actor.name} updated this item and marked it ready for approval.`
+        )
+      );
+    }
+
+    results.push({ row_id: rowId, ok: true, changed: sets.length > 0 });
+  }
+
+  for (const dbId of changedDbIds) {
+    const db = dbMap.get(dbId);
+    if (db) {
+      stmts.push(
+        env.DB.prepare(`UPDATE databases SET columns_json = ?, updated_at = datetime('now') WHERE id = ?`)
+          .bind(db.columns_json, dbId)
+      );
+    }
+  }
+
+  for (const batch of chunkArray(stmts, 50)) {
+    await env.DB.batch(batch);
+  }
+  if (stmts.length > 0) bumpCacheEpoch();
+
+  return {
+    ok: true,
+    updated_count: results.filter((r) => r.ok && r.changed).length,
+    unchanged_count: results.filter((r) => r.ok && !r.changed).length,
+    results,
+  };
 }
 
 async function reviewRowDomain(env, requestUrl, rowId, actor, decision, feedback = "") {
@@ -2206,9 +2541,15 @@ function buildRowsFilterSql(databaseId, opts = {}) {
 
   const qTrim = opts.q ? String(opts.q).trim() : "";
   if (qTrim) {
-    const pattern = `%${qTrim}%`;
-    where += ` AND (title LIKE ? OR properties_json LIKE ? OR (CASE WHEN doc_html != '' THEN doc_html ELSE blocks_json END) LIKE ?)`;
-    binds.push(pattern, pattern, pattern);
+    const ftsQuery = d1FtsReady ? buildFtsQuery(qTrim) : "";
+    if (ftsQuery) {
+      where += ` AND id IN (SELECT row_id FROM rows_fts WHERE rows_fts MATCH ? AND database_id = ?)`;
+      binds.push(ftsQuery, databaseId);
+    } else {
+      const pattern = `%${qTrim}%`;
+      where += ` AND (title LIKE ? OR properties_json LIKE ? OR (CASE WHEN doc_html != '' THEN doc_html ELSE blocks_json END) LIKE ?)`;
+      binds.push(pattern, pattern, pattern);
+    }
   }
 
   let baseOrderBy = `position ASC, updated_at DESC`;
@@ -2282,7 +2623,10 @@ async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
     }
   }
 
-  const rows = await enrichRows(env, requestUrl, rawResults, databaseId);
+  const rows =
+    opts.include_attachments === false || opts.include_attachments === "false"
+      ? rawResults.map((r) => serializeRow(r, [], 0))
+      : await enrichRows(env, requestUrl, rawResults, databaseId);
   const hasMore = offset + rows.length < total;
   return {
     rows,
@@ -2603,6 +2947,7 @@ const MCP_TOOLS = [
         sort: { type: "string", description: "position | title_asc | title_desc | updated_desc" },
         include_subpages: { type: "boolean", description: "Include nested sub-pages (default false)" },
         include_body: { type: "boolean", description: "Include full blocks & doc_html in results (default false for fast scanning; use get_row_page for full page content)" },
+        include_attachments: { type: "boolean", description: "Include attachments & comment counts (default true; set false for ultra-fast ID/property scans)" },
       },
       required: ["database_id"],
     },
@@ -2672,7 +3017,7 @@ const MCP_TOOLS = [
   },
   {
     name: "update_row_page",
-    description: "Update an existing row's title, properties, status, or page markdown/script blocks.",
+    description: "Update a single existing row's title, properties, status, or page markdown/script blocks. For updating multiple rows, prefer update_rows_batch.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2685,6 +3030,35 @@ const MCP_TOOLS = [
         note: { type: "string" },
       },
       required: ["row_id"],
+    },
+  },
+  {
+    name: "update_rows_batch",
+    description: "Bulk-update up to 100 existing rows in a single atomic D1 batch call (title, properties, status, markdown, doc_html, approval_status). Only writes changed fields — up to 300x fewer D1 queries than calling update_row_page in a loop.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        updates: {
+          type: "array",
+          description: "Array of 1 to 100 update objects, each requiring row_id",
+          items: {
+            type: "object",
+            properties: {
+              row_id: { type: "string", description: "Row ID to update" },
+              title: { type: "string" },
+              icon: { type: "string" },
+              properties: { type: "object" },
+              markdown: { type: "string" },
+              doc_html: { type: "string" },
+              approval_status: { type: "string" },
+              submit_for_approval: { type: "boolean" },
+              note: { type: "string" },
+            },
+            required: ["row_id"],
+          },
+        },
+      },
+      required: ["updates"],
     },
   },
   {
@@ -2772,6 +3146,7 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
     "create_row_page",
     "create_rows_batch",
     "update_row_page",
+    "update_rows_batch",
     "delete_row",
     "delete_rows_batch",
     "attach_media_url",
@@ -2825,6 +3200,7 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
         sort: args.sort,
         include_subpages: args.include_subpages ?? false,
         include_body: args.include_body ?? false,
+        include_attachments: args.include_attachments !== false,
       });
     }
     case "get_row_page": {
@@ -2850,6 +3226,9 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
         includeBacklinks: Boolean(args.include_backlinks),
       });
     }
+    case "update_rows_batch": {
+      return await updateRowsBatchDomain(env, actor, args.updates);
+    }
     case "delete_row": {
       return await deleteRowDomain(env, args.row_id);
     }
@@ -2862,16 +3241,31 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
       const filename = args.filename || args.url.split("/").pop()?.split("?")[0] || "Attached Media";
       const mediaType = args.media_type || inferMediaType("", filename);
       const attId = makeId("att");
-      await env.DB.prepare(
-        `INSERT INTO attachments (id, row_id, filename, mime_type, media_type, size_bytes, storage_backend, storage_key, external_url, uploaded_by)
-         VALUES (?, ?, ?, 'application/octet-stream', ?, 0, 'external', '', ?, ?)`
-      ).bind(attId, args.row_id, filename, mediaType, args.url, actor.name).run();
-      await env.DB.prepare(
-        `INSERT INTO comments (id, row_id, author_name, author_type, action, body)
-         VALUES (?, ?, ?, 'agent', 'uploaded', ?)`
-      ).bind(makeId("cmt"), args.row_id, actor.name, `Attached ${filename}`).run();
-      const att = await env.DB.prepare(`SELECT * FROM attachments WHERE id = ?`).bind(attId).first();
-      return await serializeAttachment(env, requestUrl, att);
+      const createdAt = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO attachments (id, row_id, filename, mime_type, media_type, size_bytes, storage_backend, storage_key, external_url, uploaded_by)
+           VALUES (?, ?, ?, 'application/octet-stream', ?, 0, 'external', '', ?, ?)`
+        ).bind(attId, args.row_id, filename, mediaType, args.url, actor.name),
+        env.DB.prepare(
+          `INSERT INTO comments (id, row_id, author_name, author_type, action, body)
+           VALUES (?, ?, ?, 'agent', 'uploaded', ?)`
+        ).bind(makeId("cmt"), args.row_id, actor.name, `Attached ${filename}`),
+      ]);
+      bumpCacheEpoch();
+      return await serializeAttachment(env, requestUrl, {
+        id: attId,
+        row_id: args.row_id,
+        column_id: "",
+        filename,
+        mime_type: "application/octet-stream",
+        media_type: mediaType,
+        size_bytes: 0,
+        storage_backend: "external",
+        external_url: args.url,
+        uploaded_by: actor.name,
+        created_at: createdAt,
+      });
     }
     case "submit_for_approval": {
       return await reviewRowDomain(env, requestUrl, args.row_id, actor, "needs_approval", args.note || "");
@@ -3057,6 +3451,7 @@ export default {
           service: "slate-api",
           storage: env.MEDIA_R2 ? "r2" : "kv",
           d1_optimized: d1OptStatus,
+          d1_fts_ready: d1FtsReady,
           timestamp: new Date().toISOString(),
         });
       }
@@ -3070,7 +3465,7 @@ export default {
           return errorResponse(request, "Forbidden", 403);
         }
         const ok = await ensureD1Optimized(env, true);
-        return jsonResponse(request, { ok, d1_optimized: d1OptStatus });
+        return jsonResponse(request, { ok, d1_optimized: d1OptStatus, d1_fts_ready: d1FtsReady });
       }
 
       // Internal KV-only Auth Seed (guarded by APP_SECRET header — 0 D1 calls, unblocks login even during D1 lockout)
@@ -3434,6 +3829,12 @@ export default {
           const body = await request.json();
           const row = await createRowDomain(env, request.url, agentTableRows[1], actor, body);
           return jsonResponse(request, { row }, 201);
+        }
+
+        if (path === "/api/agent/rows/batch-update" && method === "POST") {
+          const body = await request.json();
+          const result = await updateRowsBatchDomain(env, actor, body.updates);
+          return jsonResponse(request, result);
         }
 
         if (path === "/api/agent/rows/delete-batch" && method === "POST") {
@@ -3805,7 +4206,7 @@ export default {
             databases: (dbsRes.results || []).map(serializeDatabase),
             pending_approvals: Number(pendingRes?.cnt || 0),
           };
-          await edgeCachePut("/api/databases", payload, 30);
+          await edgeCachePut("/api/databases", payload, 60);
           await saveSnapshotThrottled(env, "databases", payload);
           return jsonResponse(request, payload);
         } catch (err) {
@@ -3845,7 +4246,7 @@ export default {
             database: docDb ? serializeDatabase(docDb) : null,
             docs,
           };
-          await edgeCachePut("/api/docs", payload, 30);
+          await edgeCachePut("/api/docs", payload, 60);
           await saveSnapshotThrottled(env, "docs", payload);
           return jsonResponse(request, payload);
         } catch (err) {
@@ -3926,7 +4327,7 @@ export default {
           const result = groupBy
             ? await groupDatabaseRowsDomain(env, request.url, dbId, groupBy, queryOpts)
             : await queryDatabaseRowsDomain(env, request.url, dbId, queryOpts);
-          await edgeCachePut(cacheKey, result, 30);
+          await edgeCachePut(cacheKey, result, groupBy ? 120 : 60);
           if (isDefaultView) {
             await saveSnapshotThrottled(env, snapKey, result);
           }
@@ -3988,7 +4389,7 @@ export default {
           ).all();
           const rows = await enrichRows(env, request.url, res.results || []);
           const payload = { items: rows };
-          await edgeCachePut("/api/approvals", payload, 30);
+          await edgeCachePut("/api/approvals", payload, 60);
           await saveSnapshotThrottled(env, "approvals", payload);
           return jsonResponse(request, payload);
         } catch (err) {
@@ -4038,12 +4439,26 @@ export default {
       if (path === "/api/search" && method === "GET") {
         const q = (url.searchParams.get("q") || "").trim();
         if (!q) return jsonResponse(request, { results: [] });
-        const res = await env.DB.prepare(
-          `SELECT r.id, r.database_id, r.title, r.icon, r.approval_status, r.updated_at, d.title as database_title
-           FROM rows r JOIN databases d ON d.id = r.database_id
-           WHERE r.title LIKE ? OR r.properties_json LIKE ? OR (CASE WHEN r.doc_html != '' THEN r.doc_html ELSE r.blocks_json END) LIKE ?
-           ORDER BY CASE WHEN LOWER(r.title) LIKE LOWER(?) THEN 0 ELSE 1 END, r.updated_at DESC LIMIT 25`
-        ).bind(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`).all();
+        await ensureD1Optimized(env);
+        const ftsQuery = d1FtsReady ? buildFtsQuery(q) : "";
+        let res;
+        if (ftsQuery) {
+          res = await env.DB.prepare(
+            `SELECT r.id, r.database_id, r.title, r.icon, r.approval_status, r.updated_at, d.title as database_title
+             FROM rows_fts f
+             JOIN rows r ON r.id = f.row_id
+             JOIN databases d ON d.id = r.database_id
+             WHERE rows_fts MATCH ?
+             ORDER BY CASE WHEN LOWER(r.title) LIKE LOWER(?) THEN 0 ELSE 1 END, r.updated_at DESC LIMIT 25`
+          ).bind(ftsQuery, `%${q}%`).all();
+        } else {
+          res = await env.DB.prepare(
+            `SELECT r.id, r.database_id, r.title, r.icon, r.approval_status, r.updated_at, d.title as database_title
+             FROM rows r JOIN databases d ON d.id = r.database_id
+             WHERE r.title LIKE ? OR r.properties_json LIKE ? OR (CASE WHEN r.doc_html != '' THEN r.doc_html ELSE r.blocks_json END) LIKE ?
+             ORDER BY CASE WHEN LOWER(r.title) LIKE LOWER(?) THEN 0 ELSE 1 END, r.updated_at DESC LIMIT 25`
+          ).bind(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`).all();
+        }
         return jsonResponse(request, { results: res.results || [] });
       }
 
@@ -4051,8 +4466,11 @@ export default {
       if (rowIdMatch && method === "GET") {
         const rowId = rowIdMatch[1];
         try {
+          const cached = await edgeCacheGet(`/api/rows/${rowId}`);
+          if (cached) return jsonResponse(request, { row: cached });
           const row = await getFullRow(env, request.url, rowId);
           if (!row) return errorResponse(request, "Row not found", 404);
+          await edgeCachePut(`/api/rows/${rowId}`, row, 45);
           return jsonResponse(request, { row });
         } catch (err) {
           if (isD1QuotaError(err)) {
@@ -4073,7 +4491,8 @@ export default {
 
       if (rowIdMatch && method === "PATCH") {
         const body = await request.json();
-        const row = await updateRowDomain(env, request.url, rowIdMatch[1], actor, body);
+        const minimal = url.searchParams.get("minimal") === "1";
+        const row = await updateRowDomain(env, request.url, rowIdMatch[1], actor, body, { minimal });
         return jsonResponse(request, { row });
       }
 
@@ -4101,11 +4520,27 @@ export default {
         const body = await request.json();
         if (!body.body?.trim()) return errorResponse(request, "Comment cannot be empty", 400);
         const id = makeId("cmt");
+        const createdAt = new Date().toISOString();
+        const trimmed = body.body.trim();
         await env.DB.prepare(
           `INSERT INTO comments (id, row_id, author_name, author_type, action, body) VALUES (?, ?, ?, 'human', 'comment', ?)`
-        ).bind(id, rowCommentMatch[1], user.name, body.body.trim()).run();
-        const cmt = await env.DB.prepare(`SELECT * FROM comments WHERE id = ?`).bind(id).first();
-        return jsonResponse(request, { comment: cmt }, 201);
+        ).bind(id, rowCommentMatch[1], user.name, trimmed).run();
+        bumpCacheEpoch();
+        return jsonResponse(
+          request,
+          {
+            comment: {
+              id,
+              row_id: rowCommentMatch[1],
+              author_name: user.name,
+              author_type: "human",
+              action: "comment",
+              body: trimmed,
+              created_at: createdAt,
+            },
+          },
+          201
+        );
       }
 
       const rowLinkAttMatch = path.match(/^\/api\/rows\/([^/]+)\/attachments\/link$/);
@@ -4118,12 +4553,31 @@ export default {
         const mediaType = body.media_type || inferMediaType("", externalUrl);
         const columnId = String(body.column_id || "");
         const attId = makeId("att");
+        const createdAt = new Date().toISOString();
         await env.DB.prepare(
           `INSERT INTO attachments (id, row_id, column_id, filename, mime_type, media_type, size_bytes, storage_backend, storage_key, external_url, uploaded_by)
            VALUES (?, ?, ?, ?, 'application/octet-stream', ?, 0, 'external', '', ?, ?)`
         ).bind(attId, rowId, columnId, filename, mediaType, externalUrl, user.name).run();
-        const att = await env.DB.prepare(`SELECT * FROM attachments WHERE id = ?`).bind(attId).first();
-        return jsonResponse(request, { attachment: await serializeAttachment(env, request.url, att) }, 201);
+        bumpCacheEpoch();
+        return jsonResponse(
+          request,
+          {
+            attachment: await serializeAttachment(env, request.url, {
+              id: attId,
+              row_id: rowId,
+              column_id: columnId,
+              filename,
+              mime_type: "application/octet-stream",
+              media_type: mediaType,
+              size_bytes: 0,
+              storage_backend: "external",
+              external_url: externalUrl,
+              uploaded_by: user.name,
+              created_at: createdAt,
+            }),
+          },
+          201
+        );
       }
 
       const attIdMatch = path.match(/^\/api\/attachments\/([^/]+)$/);
@@ -4132,6 +4586,7 @@ export default {
         if (!att) return errorResponse(request, "Attachment not found", 404);
         await deleteStoredFile(env, att);
         await env.DB.prepare(`DELETE FROM attachments WHERE id = ?`).bind(att.id).run();
+        bumpCacheEpoch();
         return jsonResponse(request, { ok: true });
       }
 

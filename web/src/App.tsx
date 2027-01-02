@@ -96,8 +96,8 @@ export function App() {
   const [newViewName, setNewViewName] = useState("");
   const [newViewType, setNewViewType] = useState<ViewType>("board");
 
-  async function refreshDatabases(selectId?: string) {
-    const res = await api.listDatabases();
+  async function refreshDatabases(selectId?: string, force = false) {
+    const res = await api.listDatabases({ force });
     setDatabases(res.databases);
     setPendingApprovals(res.pending_approvals);
     if (selectId) {
@@ -143,6 +143,7 @@ export function App() {
       dbId: string,
       opts?: {
         clearFirst?: boolean;
+        force?: boolean;
         q?: string;
         filterCol?: string;
         filterVal?: string;
@@ -168,6 +169,7 @@ export function App() {
           filter_col: opts?.filterCol ?? primarySelectCol?.id,
           filter_val: opts?.filterVal !== undefined ? opts.filterVal : effectiveStatusFilter,
           sort: opts?.sort ?? (sortAsc ? "title_asc" : "position"),
+          force: opts?.force,
         });
         if (seq !== fetchSeqRef.current) return;
         const nextRows = res.rows || [];
@@ -251,7 +253,7 @@ export function App() {
   useEffect(() => {
     const t = setTimeout(() => {
       setDebouncedSearch(searchFilter);
-    }, 220);
+    }, 350);
     return () => clearTimeout(t);
   }, [searchFilter]);
 
@@ -323,18 +325,30 @@ export function App() {
     rowId: string,
     patch: { title?: string; properties?: Record<string, PropertyValue> }
   ) {
-    const res = await api.updateRow(rowId, patch);
+    const res = await api.updateRow(rowId, patch, { minimal: true });
     const touchedApproval =
       patch.properties?.status === "Needs Approval" ||
       patch.properties?.status === "Approved" ||
       patch.properties?.status === "Changes Requested";
     if (activeView.type === "board") {
-      if (touchedApproval) await refreshDatabases();
+      if (touchedApproval) await refreshDatabases(undefined, true);
     } else if (res.row) {
-      setRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, ...res.row } : r)));
-      if (touchedApproval) await refreshDatabases();
+      setRows((prev) =>
+        prev.map((r) =>
+          r.id === rowId
+            ? {
+                ...r,
+                ...res.row,
+                attachments: res.row.attachments ?? r.attachments,
+                comments_count: res.row.comments_count ?? r.comments_count,
+                linked_docs: { ...(r.linked_docs || {}), ...(res.row.linked_docs || {}) },
+              }
+            : r
+        )
+      );
+      if (touchedApproval) await refreshDatabases(undefined, true);
     } else if (currentDb) {
-      await refreshRows(currentDb.id);
+      await refreshRows(currentDb.id, { force: true });
     }
   }
 
@@ -507,10 +521,10 @@ export function App() {
             </div>
             <button
               onClick={() => {
-                refreshDatabases();
+                refreshDatabases(undefined, true);
                 if (currentDb) {
                   if (activeView.type === "board") setBoardRefreshTick((t) => t + 1);
-                  else refreshRows(currentDb.id, { clearFirst: true });
+                  else refreshRows(currentDb.id, { clearFirst: true, force: true });
                 }
               }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white hover:bg-[#FFFDF5] border border-[#E7CA77] rounded-md text-[12px] font-medium text-[#7A5200] cursor-pointer shrink-0"
@@ -879,7 +893,7 @@ export function App() {
                 future read-only viewing stays populated.
               </p>
               <button
-                onClick={() => refreshDatabases()}
+                onClick={() => refreshDatabases(undefined, true)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1F1F1D] hover:bg-[#333330] text-white text-[13px] font-medium rounded-lg cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Check if D1 has reset

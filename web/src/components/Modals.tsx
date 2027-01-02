@@ -156,13 +156,14 @@ export function SearchModal({
 
   useEffect(() => {
     const t = window.setTimeout(async () => {
-      if (!q.trim()) {
+      const trimmed = q.trim();
+      if (trimmed.length < 2) {
         setResults([]);
         return;
       }
-      const res = await api.search(q.trim());
+      const res = await api.search(trimmed);
       setResults(res.results);
-    }, 180);
+    }, 350);
     return () => window.clearTimeout(t);
   }, [q]);
 

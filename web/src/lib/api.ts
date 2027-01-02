@@ -10,6 +10,13 @@ import type {
   User,
   ViewDef,
 } from "./types";
+import {
+  clearAllLocalCache,
+  getFreshMemCache,
+  getOfflineFallback,
+  invalidateMemCache,
+  setLocalCache,
+} from "./localCache";
 
 const SESSION_STORAGE_KEY = "slate_session_token";
 
@@ -109,14 +116,42 @@ export const api = {
       await request("/api/auth/logout", { method: "POST" });
     } finally {
       setStoredSession(null);
+      clearAllLocalCache();
     }
   },
   me: () => request<{ user: User; workerUrl: string; storageBackend: string }>("/api/auth/me"),
 
   // Databases
-  listDatabases: () =>
-    request<{ databases: Database[]; pending_approvals: number }>("/api/databases"),
-  createDatabase: (payload: {
+  listDatabases: async (opts?: { force?: boolean }) => {
+    const cacheKey = "databases";
+    if (!opts?.force) {
+      const hit = getFreshMemCache<{ databases: Database[]; pending_approvals: number }>(cacheKey);
+      if (hit) return hit;
+    }
+    const res = await request<{
+      databases: Database[];
+      pending_approvals: number;
+      degraded?: boolean;
+      snapshot_at?: string | null;
+      reset_at?: string;
+    }>("/api/databases");
+    if (res.degraded && (!res.databases || res.databases.length === 0)) {
+      const fallback = getOfflineFallback<{ databases: Database[]; pending_approvals: number }>(cacheKey);
+      if (fallback && fallback.data.databases.length > 0) {
+        emitDegradedStatus({
+          active: true,
+          reason: "d1_quota",
+          snapshotAt: fallback.savedAt,
+          resetAt: res.reset_at || "00:00 UTC (5:30 AM IST)",
+        });
+        return fallback.data;
+      }
+    } else if (!res.degraded) {
+      setLocalCache(cacheKey, { databases: res.databases, pending_approvals: res.pending_approvals });
+    }
+    return res;
+  },
+  createDatabase: async (payload: {
     title: string;
     icon?: string;
     description?: string;
@@ -124,12 +159,15 @@ export const api = {
     columns?: ColumnDef[];
     views?: ViewDef[];
     template?: string;
-  }) =>
-    request<{ database: Database }>("/api/databases", {
+  }) => {
+    const res = await request<{ database: Database }>("/api/databases", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
-  updateDatabase: (
+    });
+    invalidateMemCache();
+    return res;
+  },
+  updateDatabase: async (
     id: string,
     payload: Partial<{
       title: string;
@@ -139,30 +177,66 @@ export const api = {
       columns: ColumnDef[];
       views: ViewDef[];
     }>
-  ) =>
-    request<{ database: Database }>(`/api/databases/${id}`, {
+  ) => {
+    const res = await request<{ database: Database }>(`/api/databases/${id}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
-    }),
-  deleteDatabase: (id: string) =>
-    request<{ ok: boolean }>(`/api/databases/${id}`, { method: "DELETE" }),
+    });
+    invalidateMemCache();
+    return res;
+  },
+  deleteDatabase: async (id: string) => {
+    const res = await request<{ ok: boolean }>(`/api/databases/${id}`, { method: "DELETE" });
+    invalidateMemCache();
+    return res;
+  },
 
   // Standalone Docs & Notes
-  listDocs: () => request<{ database: Database | null; docs: RowItem[] }>("/api/docs"),
-  createDoc: (payload: {
+  listDocs: async (opts?: { force?: boolean }) => {
+    const cacheKey = "docs";
+    if (!opts?.force) {
+      const hit = getFreshMemCache<{ database: Database | null; docs: RowItem[] }>(cacheKey);
+      if (hit) return hit;
+    }
+    const res = await request<{
+      database: Database | null;
+      docs: RowItem[];
+      degraded?: boolean;
+      reset_at?: string;
+    }>("/api/docs");
+    if (res.degraded && (!res.docs || res.docs.length === 0)) {
+      const fallback = getOfflineFallback<{ database: Database | null; docs: RowItem[] }>(cacheKey);
+      if (fallback && fallback.data.docs.length > 0) {
+        emitDegradedStatus({
+          active: true,
+          reason: "d1_quota",
+          snapshotAt: fallback.savedAt,
+          resetAt: res.reset_at || "00:00 UTC (5:30 AM IST)",
+        });
+        return fallback.data;
+      }
+    } else if (!res.degraded) {
+      setLocalCache(cacheKey, { database: res.database, docs: res.docs });
+    }
+    return res;
+  },
+  createDoc: async (payload: {
     title: string;
     icon?: string;
     doc_html?: string;
     properties?: Record<string, PropertyValue>;
     submit_for_approval?: boolean;
-  }) =>
-    request<{ doc: RowItem }>("/api/docs", {
+  }) => {
+    const res = await request<{ doc: RowItem }>("/api/docs", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
+    });
+    invalidateMemCache();
+    return res;
+  },
 
   // Rows
-  listRows: (
+  listRows: async (
     databaseId: string,
     opts: {
       limit?: number;
@@ -173,6 +247,7 @@ export const api = {
       filter_col2?: string;
       filter_val2?: string;
       sort?: "position" | "title_asc" | "title_desc" | "updated_desc";
+      force?: boolean;
     } = {}
   ) => {
     const params = new URLSearchParams();
@@ -189,16 +264,61 @@ export const api = {
     }
     if (opts.sort && opts.sort !== "position") params.set("sort", opts.sort);
     const qs = params.toString();
-    return request<{
+    const isDefaultPage =
+      !opts.q?.trim() &&
+      !opts.filter_val &&
+      !opts.filter_val2 &&
+      (!opts.offset || opts.offset === 0) &&
+      (!opts.sort || opts.sort === "position");
+    const cacheKey = isDefaultPage ? `rows:${databaseId}` : `rows:${databaseId}:${qs}`;
+
+    if (!opts.force && (!opts.offset || opts.offset === 0)) {
+      const hit = getFreshMemCache<{
+        rows: RowItem[];
+        total: number;
+        limit: number;
+        offset: number;
+        has_more: boolean;
+        next_offset: number | null;
+      }>(cacheKey);
+      if (hit) return hit;
+    }
+
+    const res = await request<{
       rows: RowItem[];
       total: number;
       limit: number;
       offset: number;
       has_more: boolean;
       next_offset: number | null;
+      degraded?: boolean;
+      reset_at?: string;
     }>(`/api/databases/${databaseId}/rows${qs ? `?${qs}` : ""}`);
+
+    if (res.degraded && (!res.rows || res.rows.length === 0) && isDefaultPage) {
+      const fallback = getOfflineFallback<{
+        rows: RowItem[];
+        total: number;
+        limit: number;
+        offset: number;
+        has_more: boolean;
+        next_offset: number | null;
+      }>(cacheKey);
+      if (fallback && fallback.data.rows.length > 0) {
+        emitDegradedStatus({
+          active: true,
+          reason: "d1_quota",
+          snapshotAt: fallback.savedAt,
+          resetAt: res.reset_at || "00:00 UTC (5:30 AM IST)",
+        });
+        return fallback.data;
+      }
+    } else if (!res.degraded && (!opts.offset || opts.offset === 0)) {
+      setLocalCache(cacheKey, res, isDefaultPage);
+    }
+    return res;
   },
-  listGroupedRows: (
+  listGroupedRows: async (
     databaseId: string,
     groupBy: string,
     opts: {
@@ -207,6 +327,7 @@ export const api = {
       filter_col?: string;
       filter_val?: string;
       sort?: "position" | "title_asc" | "title_desc" | "updated_desc";
+      force?: boolean;
     } = {}
   ) => {
     const params = new URLSearchParams();
@@ -218,7 +339,14 @@ export const api = {
       params.set("filter_val", opts.filter_val);
     }
     if (opts.sort && opts.sort !== "position") params.set("sort", opts.sort);
-    return request<{
+
+    const isDefaultBoard =
+      !opts.q?.trim() && !opts.filter_val && (!opts.sort || opts.sort === "position");
+    const cacheKey = isDefaultBoard
+      ? `board:${databaseId}:${groupBy}`
+      : `board:${databaseId}:${params.toString()}`;
+
+    type BoardRes = {
       group_by: string;
       total: number;
       per_group_limit: number;
@@ -231,9 +359,33 @@ export const api = {
           next_offset: number | null;
         }
       >;
-    }>(`/api/databases/${databaseId}/rows?${params.toString()}`);
+      degraded?: boolean;
+      reset_at?: string;
+    };
+
+    if (!opts.force) {
+      const hit = getFreshMemCache<BoardRes>(cacheKey);
+      if (hit) return hit;
+    }
+
+    const res = await request<BoardRes>(`/api/databases/${databaseId}/rows?${params.toString()}`);
+    if (res.degraded && res.total === 0 && isDefaultBoard) {
+      const fallback = getOfflineFallback<BoardRes>(cacheKey);
+      if (fallback && fallback.data.total > 0) {
+        emitDegradedStatus({
+          active: true,
+          reason: "d1_quota",
+          snapshotAt: fallback.savedAt,
+          resetAt: res.reset_at || "00:00 UTC (5:30 AM IST)",
+        });
+        return fallback.data;
+      }
+    } else if (!res.degraded) {
+      setLocalCache(cacheKey, res, isDefaultBoard);
+    }
+    return res;
   },
-  createRow: (
+  createRow: async (
     databaseId: string,
     payload: Partial<{
       title: string;
@@ -244,13 +396,29 @@ export const api = {
       doc_html: string;
       submit_for_approval: boolean;
     }>
-  ) =>
-    request<{ row: RowItem }>(`/api/databases/${databaseId}/rows`, {
+  ) => {
+    const res = await request<{ row: RowItem }>(`/api/databases/${databaseId}/rows`, {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
-  getRow: (rowId: string) => request<{ row: RowItem }>(`/api/rows/${rowId}`),
-  updateRow: (
+    });
+    invalidateMemCache();
+    return res;
+  },
+  getRow: async (rowId: string) => {
+    const cacheKey = `row:${rowId}`;
+    try {
+      const res = await request<{ row: RowItem }>(`/api/rows/${rowId}`);
+      if (res.row) setLocalCache(cacheKey, res, true);
+      return res;
+    } catch (err) {
+      const fallback = getOfflineFallback<{ row: RowItem }>(cacheKey);
+      if (fallback && currentDegradedStatus.active) {
+        return fallback.data;
+      }
+      throw err;
+    }
+  },
+  updateRow: async (
     rowId: string,
     payload: Partial<{
       title: string;
@@ -260,28 +428,42 @@ export const api = {
       doc_html: string;
       approval_status: RowItem["approval_status"];
       position: number;
-    }>
-  ) =>
-    request<{ row: RowItem }>(`/api/rows/${rowId}`, {
+    }>,
+    opts?: { minimal?: boolean }
+  ) => {
+    const qs = opts?.minimal ? "?minimal=1" : "";
+    const res = await request<{ row: RowItem }>(`/api/rows/${rowId}${qs}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
-    }),
-  deleteRow: (rowId: string) =>
-    request<{ ok: boolean }>(`/api/rows/${rowId}`, { method: "DELETE" }),
-  reviewRow: (
+    });
+    invalidateMemCache();
+    return res;
+  },
+  deleteRow: async (rowId: string) => {
+    const res = await request<{ ok: boolean }>(`/api/rows/${rowId}`, { method: "DELETE" });
+    invalidateMemCache();
+    return res;
+  },
+  reviewRow: async (
     rowId: string,
     decision: "approved" | "changes_requested" | "needs_approval",
     feedback?: string
-  ) =>
-    request<{ row: RowItem }>(`/api/rows/${rowId}/review`, {
+  ) => {
+    const res = await request<{ row: RowItem }>(`/api/rows/${rowId}/review`, {
       method: "POST",
       body: JSON.stringify({ decision, feedback }),
-    }),
-  addComment: (rowId: string, body: string) =>
-    request<{ comment: CommentItem }>(`/api/rows/${rowId}/comments`, {
+    });
+    invalidateMemCache();
+    return res;
+  },
+  addComment: async (rowId: string, body: string) => {
+    const res = await request<{ comment: CommentItem }>(`/api/rows/${rowId}/comments`, {
       method: "POST",
       body: JSON.stringify({ body }),
-    }),
+    });
+    invalidateMemCache(`row:${rowId}`);
+    return res;
+  },
 
   // Search & Approvals
   lookupRows: (opts: { database_id?: string; q?: string; limit?: number } = {}) => {

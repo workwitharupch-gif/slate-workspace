@@ -72,7 +72,7 @@ export function RelationCellPicker({
         .finally(() => {
           if (active) setLoading(false);
         });
-    }, 140);
+    }, 300);
     return () => {
       active = false;
       clearTimeout(timer);
