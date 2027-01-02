@@ -13,6 +13,36 @@ import type {
 
 const SESSION_STORAGE_KEY = "slate_session_token";
 
+export interface DegradedStatus {
+  active: boolean;
+  reason?: string;
+  snapshotAt?: string | null;
+  resetAt?: string;
+}
+
+const degradedListeners = new Set<(status: DegradedStatus) => void>();
+let currentDegradedStatus: DegradedStatus = { active: false };
+
+function emitDegradedStatus(next: DegradedStatus) {
+  if (
+    currentDegradedStatus.active === next.active &&
+    currentDegradedStatus.snapshotAt === next.snapshotAt &&
+    currentDegradedStatus.resetAt === next.resetAt
+  ) {
+    return;
+  }
+  currentDegradedStatus = next;
+  for (const fn of degradedListeners) fn(next);
+}
+
+export function onDegradedStatusChange(fn: (status: DegradedStatus) => void) {
+  degradedListeners.add(fn);
+  fn(currentDegradedStatus);
+  return () => {
+    degradedListeners.delete(fn);
+  };
+}
+
 export function getStoredSession(): string | null {
   try {
     return localStorage.getItem(SESSION_STORAGE_KEY);
@@ -44,6 +74,20 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     credentials: "include",
   });
   const data = await res.json().catch(() => ({}));
+  const degradedHeader = res.headers.get("X-Slate-Degraded");
+  if (degradedHeader === "d1-quota" || data?.degraded_reason === "d1_quota") {
+    emitDegradedStatus({
+      active: true,
+      reason: "d1_quota",
+      snapshotAt: res.headers.get("X-Slate-Snapshot-At") || data?.snapshot_at || null,
+      resetAt: data?.reset_at || "00:00 UTC (5:30 AM IST)",
+    });
+  } else if (
+    res.ok &&
+    (path === "/api/databases" || path.startsWith("/api/databases/") || path === "/api/docs")
+  ) {
+    emitDegradedStatus({ active: false });
+  }
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }

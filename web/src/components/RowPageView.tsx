@@ -61,7 +61,7 @@ export function RowPageView({
   onToggleFullScreen: () => void;
   onClose: () => void;
   onOpenRow: (id: string, preferFullScreen?: boolean, databaseId?: string) => void;
-  onRowChanged: () => void;
+  onRowChanged: (updatedRow?: RowItem) => void;
   onRowDeleted: () => void;
 }) {
   const [row, setRow] = useState<RowItem | null>(null);
@@ -122,18 +122,18 @@ export function RowPageView({
           doc_html: latestHtmlRef.current,
         });
         setRow(res.row);
-        onRowChanged();
+        onRowChanged(res.row);
       } finally {
         setSaving(false);
       }
-    }, 500);
+    }, 900);
   }
 
   async function updateIcon(icon: string) {
     setPickingIcon(false);
     const res = await api.updateRow(rowId, { icon });
     setRow(res.row);
-    onRowChanged();
+    onRowChanged(res.row);
   }
 
   async function updateProperty(colId: string, value: PropertyValue) {
@@ -142,7 +142,7 @@ export function RowPageView({
     try {
       const res = await api.updateRow(rowId, { properties: { [colId]: value } });
       setRow(res.row);
-      onRowChanged();
+      onRowChanged(res.row);
     } finally {
       setSaving(false);
     }

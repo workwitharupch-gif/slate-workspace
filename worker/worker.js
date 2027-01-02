@@ -4,11 +4,343 @@ const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks (fits safely under KV 25 MiB
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 const MEDIA_SIG_TTL_SECONDS = 60 * 60 * 12; // 12 hours
 const D1_IN_CHUNK = 80; // Safely below Cloudflare D1's 100 bound SQL parameter cap
+const OPT_KV_KEY = "sys:d1_opt_v1";
+const SNAP_THROTTLE_MS = 30 * 60 * 1000; // Max 1 KV snapshot write per key every 30 min (stays well under 1k KV writes/day)
+const AGENT_LAST_SEEN_THROTTLE_MS = 15 * 60 * 1000; // Update agent last_seen_at in D1 at most every 15 min
+const AGENT_RPM_LIMIT = 180; // Per-isolate runaway-loop guard for MCP/agent keys
+const D1_QUOTA_RESET_LABEL = "00:00 UTC (5:30 AM IST)";
+
+let d1OptStatus = "unknown"; // "unknown" | "ready" | "pending"
+let d1OptInFlight = null;
+let cacheEpoch = 1;
+const snapLastWrite = new Map();
+const agentLastSeenMap = new Map();
+const agentRateMap = new Map();
+const revokedTokenHashes = new Set();
 
 function chunkArray(arr, size = D1_IN_CHUNK) {
   const out = [];
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
   return out;
+}
+
+function isD1QuotaError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("exceeded d1's free tier") ||
+    msg.includes("daily row read limit") ||
+    msg.includes("daily row write limit") ||
+    (msg.includes("d1_error") && (msg.includes("limit") || msg.includes("quota"))) ||
+    msg.includes("sqlite_full")
+  );
+}
+
+function bumpCacheEpoch() {
+  cacheEpoch += 1;
+}
+
+function base64UrlEncode(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlDecode(b64) {
+  const norm = b64.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  const bin = atob(norm + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+async function signHmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret || "slate-fallback-secret"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return hexFromBytes(new Uint8Array(sig));
+}
+
+async function issueSessionToken(secret, user) {
+  const payload = {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    role: user.role,
+    created_at: user.created_at || new Date().toISOString(),
+    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+  };
+  const encoded = base64UrlEncode(JSON.stringify(payload));
+  const sig = await signHmacHex(secret, `slate_ses_v2:${encoded}`);
+  return `v2.${encoded}.${sig}`;
+}
+
+async function verifySessionToken(secret, token) {
+  if (!token || !token.startsWith("v2.")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  const expected = await signHmacHex(secret, `slate_ses_v2:${encoded}`);
+  if (!constantTimeEqual(sig, expected)) return null;
+  try {
+    const payload = JSON.parse(base64UrlDecode(encoded));
+    if (!payload?.id || !payload?.email || !payload?.exp) return null;
+    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return {
+      id: payload.id,
+      email: payload.email,
+      name: payload.name,
+      role: payload.role,
+      created_at: payload.created_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function saveUserToKv(env, userObj) {
+  if (!env.MEDIA_KV || !userObj?.email || !userObj?.password_hash) return;
+  try {
+    const email = String(userObj.email).trim().toLowerCase();
+    await env.MEDIA_KV.put(
+      `auth:user:${email}`,
+      JSON.stringify({
+        id: userObj.id,
+        email,
+        name: userObj.name,
+        role: userObj.role,
+        password_hash: userObj.password_hash,
+        created_at: userObj.created_at || new Date().toISOString(),
+      })
+    );
+  } catch {
+    // non-fatal if KV write fails
+  }
+}
+
+async function deleteUserFromKv(env, email) {
+  if (!env.MEDIA_KV || !email) return;
+  try {
+    await env.MEDIA_KV.delete(`auth:user:${String(email).trim().toLowerCase()}`);
+  } catch {}
+}
+
+async function saveAgentToKv(env, keyHash, agentObj) {
+  if (!env.MEDIA_KV || !keyHash || !agentObj) return;
+  try {
+    await env.MEDIA_KV.put(`auth:agent:${keyHash}`, JSON.stringify(agentObj), {
+      expirationTtl: 60 * 60 * 24 * 7,
+    });
+  } catch {}
+}
+
+async function deleteAgentFromKv(env, keyHash) {
+  if (!env.MEDIA_KV || !keyHash) return;
+  try {
+    await env.MEDIA_KV.delete(`auth:agent:${keyHash}`);
+  } catch {}
+}
+
+async function saveSnapshotThrottled(env, key, payload, force = false) {
+  if (!env.MEDIA_KV || !key) return;
+  const now = Date.now();
+  const prev = snapLastWrite.get(key) || 0;
+  if (!force && now - prev < SNAP_THROTTLE_MS) return;
+  snapLastWrite.set(key, now);
+  try {
+    const serialized = JSON.stringify({ saved_at: new Date(now).toISOString(), data: payload });
+    // Keep snapshots compact (<1.5 MiB) so KV writes remain fast and cheap
+    if (serialized.length > 1500000) return;
+    await env.MEDIA_KV.put(`snap:${key}`, serialized, { expirationTtl: 60 * 60 * 48 });
+  } catch {}
+}
+
+async function loadSnapshot(env, key) {
+  if (!env.MEDIA_KV || !key) return null;
+  try {
+    return await env.MEDIA_KV.get(`snap:${key}`, "json");
+  } catch {
+    return null;
+  }
+}
+
+function checkAgentRateLimit(agentId) {
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  let list = agentRateMap.get(agentId) || [];
+  list = list.filter((ts) => now - ts < windowMs);
+  if (list.length >= AGENT_RPM_LIMIT) {
+    agentRateMap.set(agentId, list);
+    return false;
+  }
+  list.push(now);
+  agentRateMap.set(agentId, list);
+  return true;
+}
+
+async function edgeCacheGet(keyPath) {
+  try {
+    if (typeof caches === "undefined" || !caches.default) return null;
+    const req = new Request(`https://slate-cache.internal/e${cacheEpoch}${keyPath}`);
+    const hit = await caches.default.match(req);
+    if (!hit) return null;
+    return await hit.json();
+  } catch {
+    return null;
+  }
+}
+
+async function edgeCachePut(keyPath, data, ttlSeconds = 30) {
+  try {
+    if (typeof caches === "undefined" || !caches.default) return;
+    const req = new Request(`https://slate-cache.internal/e${cacheEpoch}${keyPath}`);
+    const res = new Response(JSON.stringify(data), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${ttlSeconds}`,
+      },
+    });
+    await caches.default.put(req, res);
+  } catch {}
+}
+
+function degradedHeaders(savedAt = null) {
+  const h = { "X-Slate-Degraded": "d1-quota" };
+  if (savedAt) h["X-Slate-Snapshot-At"] = savedAt;
+  return h;
+}
+
+async function ensureD1Optimized(env, forceCheck = false) {
+  if (!forceCheck && d1OptStatus === "ready") return true;
+  if (!forceCheck && env.MEDIA_KV) {
+    try {
+      const flag = await env.MEDIA_KV.get(OPT_KV_KEY);
+      if (flag === "1") {
+        d1OptStatus = "ready";
+        return true;
+      }
+    } catch {}
+  }
+  if (d1OptInFlight) return await d1OptInFlight;
+
+  d1OptInFlight = (async () => {
+    try {
+      // 1. Add row_count column to databases if missing
+      try {
+        await env.DB.prepare(`ALTER TABLE databases ADD COLUMN row_count INTEGER NOT NULL DEFAULT 0`).run();
+      } catch (e) {
+        const msg = String(e?.message || e || "").toLowerCase();
+        if (isD1QuotaError(e)) throw e;
+        if (!msg.includes("duplicate column")) throw e;
+      }
+
+      // 2. Create row_links table & all critical indexes
+      const ddlStmts = [
+        `CREATE TABLE IF NOT EXISTS row_links (
+           source_row_id TEXT NOT NULL,
+           target_row_id TEXT NOT NULL,
+           column_id TEXT NOT NULL DEFAULT '',
+           PRIMARY KEY (source_row_id, target_row_id, column_id)
+         )`,
+        `CREATE INDEX IF NOT EXISTS idx_row_links_target ON row_links(target_row_id)`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_db_parent_pos ON rows(database_id, parent_row_id, position ASC, updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_db_parent_title ON rows(database_id, parent_row_id, title COLLATE NOCASE ASC, position ASC)`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_db_parent_updated ON rows(database_id, parent_row_id, updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_parent ON rows(parent_row_id) WHERE parent_row_id IS NOT NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_rows_approval ON rows(approval_status, updated_at DESC) WHERE approval_status != 'none'`,
+        `CREATE INDEX IF NOT EXISTS idx_attachments_row ON attachments(row_id, created_at ASC)`,
+        `CREATE INDEX IF NOT EXISTS idx_comments_row ON comments(row_id, created_at ASC)`,
+        `CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)`,
+        `CREATE INDEX IF NOT EXISTS idx_agent_keys_hash ON agent_keys(key_hash)`,
+      ];
+      for (const sql of ddlStmts) {
+        await env.DB.prepare(sql).run();
+      }
+
+      // 3. Backfill databases.row_count & install automatic triggers
+      await env.DB.prepare(
+        `UPDATE databases SET row_count = (
+           SELECT COUNT(*) FROM rows r WHERE r.database_id = databases.id AND r.parent_row_id IS NULL
+         )`
+      ).run();
+
+      const triggerStmts = [
+        `DROP TRIGGER IF EXISTS trg_rows_count_ins`,
+        `DROP TRIGGER IF EXISTS trg_rows_count_del`,
+        `DROP TRIGGER IF EXISTS trg_rows_count_upd`,
+        `CREATE TRIGGER trg_rows_count_ins AFTER INSERT ON rows
+         WHEN NEW.parent_row_id IS NULL
+         BEGIN
+           UPDATE databases SET row_count = row_count + 1 WHERE id = NEW.database_id;
+         END`,
+        `CREATE TRIGGER trg_rows_count_del AFTER DELETE ON rows
+         WHEN OLD.parent_row_id IS NULL
+         BEGIN
+           UPDATE databases SET row_count = MAX(0, row_count - 1) WHERE id = OLD.database_id;
+         END`,
+        `CREATE TRIGGER trg_rows_count_upd AFTER UPDATE OF database_id, parent_row_id ON rows
+         BEGIN
+           UPDATE databases SET row_count = MAX(0, row_count - 1)
+           WHERE id = OLD.database_id AND OLD.parent_row_id IS NULL AND (NEW.database_id != OLD.database_id OR NEW.parent_row_id IS NOT NULL);
+           UPDATE databases SET row_count = row_count + 1
+           WHERE id = NEW.database_id AND NEW.parent_row_id IS NULL AND (NEW.database_id != OLD.database_id OR OLD.parent_row_id IS NOT NULL);
+         END`,
+      ];
+      for (const sql of triggerStmts) {
+        await env.DB.prepare(sql).run();
+      }
+
+      // 4. One-time backfill of row_links for existing relations/doc links
+      const linkRowsRes = await env.DB.prepare(
+        `SELECT id, properties_json FROM rows WHERE properties_json LIKE '%row_%'`
+      ).all();
+      const insertStmts = [];
+      for (const r of linkRowsRes.results || []) {
+        const pairs = collectLinkedDocPairs(safeJsonParse(r.properties_json, {}));
+        for (const p of pairs) {
+          insertStmts.push(
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO row_links (source_row_id, target_row_id, column_id) VALUES (?, ?, ?)`
+            ).bind(r.id, p.targetId, p.columnId)
+          );
+        }
+      }
+      for (const batch of chunkArray(insertStmts, 40)) {
+        await env.DB.batch(batch);
+      }
+
+      // 5. Mirror all existing team users into KV for D1-independent login
+      const usersRes = await env.DB.prepare(
+        `SELECT id, email, name, role, password_hash, created_at FROM users`
+      ).all();
+      for (const u of usersRes.results || []) {
+        await saveUserToKv(env, u);
+      }
+
+      if (env.MEDIA_KV) {
+        await env.MEDIA_KV.put(OPT_KV_KEY, "1");
+      }
+      d1OptStatus = "ready";
+      return true;
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        d1OptStatus = "pending";
+        return false;
+      }
+      console.error("ensureD1Optimized error:", err?.message || String(err));
+      return false;
+    } finally {
+      d1OptInFlight = null;
+    }
+  })();
+
+  return await d1OptInFlight;
 }
 
 // ─── Crypto & Helpers ────────────────────────────────────────────────────────
@@ -204,7 +536,7 @@ function corsHeaders(request) {
     "Access-Control-Allow-Credentials": origin ? "true" : "false",
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Slate-Session, X-Filename, X-Mime-Type, X-Column-Id, Mcp-Session-Id",
-    "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+    "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, X-Slate-Degraded, X-Slate-Snapshot-At",
   };
 }
 
@@ -689,18 +1021,58 @@ async function getSessionUser(request, env) {
     }
   }
   if (!token) return null;
-  const tokenHash = await sha256Hex(token);
-  const row = await env.DB.prepare(
-    `SELECT u.id, u.email, u.name, u.role, u.created_at, s.expires_at
-     FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ?`
-  ).bind(tokenHash).first();
-  if (!row) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) {
-    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
-    return null;
+
+  // Fast path: stateless HMAC-signed v2 session token (0 D1 reads, 0 KV reads!)
+  if (token.startsWith("v2.")) {
+    const tokenHash = await sha256Hex(token);
+    if (revokedTokenHashes.has(tokenHash)) return null;
+    return await verifySessionToken(env.APP_SECRET, token);
   }
-  return { id: row.id, email: row.email, name: row.name, role: row.role, created_at: row.created_at };
+
+  // Legacy DB-backed token: check KV first, then D1 (gracefully handling D1 quota)
+  const tokenHash = await sha256Hex(token);
+  if (revokedTokenHashes.has(tokenHash)) return null;
+  if (env.MEDIA_KV) {
+    try {
+      const cached = await env.MEDIA_KV.get(`auth:session:${tokenHash}`, "json");
+      if (cached && (!cached.expires_at || new Date(cached.expires_at).getTime() >= Date.now())) {
+        return {
+          id: cached.id,
+          email: cached.email,
+          name: cached.name,
+          role: cached.role,
+          created_at: cached.created_at,
+        };
+      }
+    } catch {}
+  }
+
+  try {
+    const row = await env.DB.prepare(
+      `SELECT u.id, u.email, u.name, u.role, u.created_at, s.expires_at
+       FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    ).bind(tokenHash).first();
+    if (!row) return null;
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+      return null;
+    }
+    const userObj = { id: row.id, email: row.email, name: row.name, role: row.role, created_at: row.created_at };
+    if (env.MEDIA_KV) {
+      try {
+        await env.MEDIA_KV.put(
+          `auth:session:${tokenHash}`,
+          JSON.stringify({ ...userObj, expires_at: row.expires_at }),
+          { expirationTtl: SESSION_TTL_SECONDS }
+        );
+      } catch {}
+    }
+    return userObj;
+  } catch (err) {
+    if (isD1QuotaError(err)) return null;
+    throw err;
+  }
 }
 
 async function getAgentFromRequest(request, env) {
@@ -709,14 +1081,37 @@ async function getAgentFromRequest(request, env) {
   if (!match) return null;
   const rawKey = match[1].trim();
   const keyHash = await sha256Hex(rawKey);
-  const agent = await env.DB.prepare(
-    `SELECT id, name, key_prefix, permissions, last_seen_at, created_at
-     FROM agent_keys WHERE key_hash = ?`
-  ).bind(keyHash).first();
-  if (!agent) return null;
-  await env.DB.prepare(
-    `UPDATE agent_keys SET last_seen_at = datetime('now') WHERE id = ?`
-  ).bind(agent.id).run();
+
+  // Check KV cache first (0 D1 reads per MCP call!)
+  let agent = null;
+  if (env.MEDIA_KV) {
+    try {
+      agent = await env.MEDIA_KV.get(`auth:agent:${keyHash}`, "json");
+    } catch {}
+  }
+
+  if (!agent) {
+    agent = await env.DB.prepare(
+      `SELECT id, name, key_prefix, permissions, last_seen_at, created_at
+       FROM agent_keys WHERE key_hash = ?`
+    ).bind(keyHash).first();
+    if (!agent) return null;
+    await saveAgentToKv(env, keyHash, agent);
+  }
+
+  // Throttle last_seen_at D1 write to at most once every 15 minutes per agent
+  const now = Date.now();
+  const lastWrite = agentLastSeenMap.get(agent.id) || 0;
+  if (now - lastWrite >= AGENT_LAST_SEEN_THROTTLE_MS) {
+    agentLastSeenMap.set(agent.id, now);
+    try {
+      await env.DB.prepare(
+        `UPDATE agent_keys SET last_seen_at = datetime('now') WHERE id = ?`
+      ).bind(agent.id).run();
+    } catch {
+      // non-fatal (including D1 quota)
+    }
+  }
   return agent;
 }
 
@@ -789,19 +1184,42 @@ function serializeRow(row, attachments = [], commentsCount = 0) {
   };
 }
 
-function collectLinkedDocIds(props = {}) {
-  const ids = [];
-  if (!props || typeof props !== "object") return ids;
-  for (const val of Object.values(props)) {
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === "string" && item.startsWith("row_")) ids.push(item);
+function collectLinkedDocPairs(props = {}) {
+  const pairs = [];
+  const seen = new Set();
+  if (!props || typeof props !== "object") return pairs;
+  for (const [colId, val] of Object.entries(props)) {
+    const items = Array.isArray(val) ? val : [val];
+    for (const item of items) {
+      if (typeof item === "string" && item.startsWith("row_")) {
+        const key = `${colId}:${item}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          pairs.push({ columnId: colId, targetId: item });
+        }
       }
-    } else if (typeof val === "string" && val.startsWith("row_")) {
-      ids.push(val);
     }
   }
-  return ids;
+  return pairs;
+}
+
+function collectLinkedDocIds(props = {}) {
+  return collectLinkedDocPairs(props).map((p) => p.targetId);
+}
+
+function buildSyncRowLinksStatements(env, sourceRowId, props = {}) {
+  const stmts = [
+    env.DB.prepare(`DELETE FROM row_links WHERE source_row_id = ?`).bind(sourceRowId),
+  ];
+  for (const p of collectLinkedDocPairs(props)) {
+    if (p.targetId === sourceRowId) continue;
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO row_links (source_row_id, target_row_id, column_id) VALUES (?, ?, ?)`
+      ).bind(sourceRowId, p.targetId, p.columnId)
+    );
+  }
+  return stmts;
 }
 
 async function resolveLinkedDocsMap(env, docIds) {
@@ -821,72 +1239,56 @@ async function resolveLinkedDocsMap(env, docIds) {
 }
 
 async function resolveBacklinks(env, rowId) {
+  // Always use indexed row_links table (0-5 rows read instead of scanning all 4,600+ rows!)
+  const ready = await ensureD1Optimized(env);
+  if (!ready) return [];
   const res = await env.DB.prepare(
-    `SELECT r.id, r.database_id, r.title, r.icon, r.properties_json, d.title as database_title, d.columns_json
-     FROM rows r JOIN databases d ON d.id = r.database_id
-     WHERE r.id != ? AND r.properties_json LIKE ?
+    `SELECT rl.column_id, r.id, r.database_id, r.title, r.icon, d.title as database_title, d.columns_json
+     FROM row_links rl
+     JOIN rows r ON r.id = rl.source_row_id
+     JOIN databases d ON d.id = r.database_id
+     WHERE rl.target_row_id = ? AND rl.source_row_id != ?
      ORDER BY r.updated_at DESC LIMIT 80`
-  ).bind(rowId, `%${rowId}%`).all();
+  ).bind(rowId, rowId).all();
   const out = [];
+  const seen = new Set();
   for (const r of res.results || []) {
-    const props = safeJsonParse(r.properties_json, {});
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
     const cols = safeJsonParse(r.columns_json, []);
     const colMap = new Map(cols.map((c) => [c.id, c.name]));
-    for (const [k, v] of Object.entries(props)) {
-      const matched = Array.isArray(v) ? v.includes(rowId) : v === rowId;
-      if (matched) {
-        out.push({
-          id: r.id,
-          database_id: r.database_id,
-          database_title: r.database_title,
-          title: r.title,
-          icon: r.icon,
-          column_id: k,
-          column_name: colMap.get(k) || k,
-        });
-        break;
-      }
-    }
+    out.push({
+      id: r.id,
+      database_id: r.database_id,
+      database_title: r.database_title,
+      title: r.title,
+      icon: r.icon,
+      column_id: r.column_id,
+      column_name: colMap.get(r.column_id) || r.column_id,
+    });
   }
   return out;
 }
 
-async function enrichRows(env, requestUrl, rows, databaseId = null) {
+async function enrichRows(env, requestUrl, rows, _databaseId = null) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
-  const idSet = new Set(ids);
   const attRows = [];
   const cmtRows = [];
-  if (databaseId && ids.length > D1_IN_CHUNK) {
-    // Fast 2-query path when hydrating >80 rows from a single table (e.g. multi-group board)
+  // Always query strictly by row_id IN (...) so SQLite uses idx_attachments_row & idx_comments_row
+  // instead of scanning all rows in database_id!
+  for (const batch of chunkArray(ids, D1_IN_CHUNK)) {
+    const placeholders = batch.map(() => "?").join(",");
     const [attRes, cmtRes] = await Promise.all([
       env.DB.prepare(
-        `SELECT a.* FROM attachments a JOIN rows r ON r.id = a.row_id WHERE r.database_id = ? ORDER BY a.created_at ASC`
-      ).bind(databaseId).all(),
+        `SELECT * FROM attachments WHERE row_id IN (${placeholders}) ORDER BY created_at ASC`
+      ).bind(...batch).all(),
       env.DB.prepare(
-        `SELECT c.row_id, COUNT(*) as cnt FROM comments c JOIN rows r ON r.id = c.row_id WHERE r.database_id = ? GROUP BY c.row_id`
-      ).bind(databaseId).all(),
+        `SELECT row_id, COUNT(*) as cnt FROM comments WHERE row_id IN (${placeholders}) GROUP BY row_id`
+      ).bind(...batch).all(),
     ]);
-    for (const a of attRes.results || []) {
-      if (idSet.has(a.row_id)) attRows.push(a);
-    }
-    for (const c of cmtRes.results || []) {
-      if (idSet.has(c.row_id)) cmtRows.push(c);
-    }
-  } else {
-    for (const batch of chunkArray(ids, D1_IN_CHUNK)) {
-      const placeholders = batch.map(() => "?").join(",");
-      const [attRes, cmtRes] = await Promise.all([
-        env.DB.prepare(
-          `SELECT * FROM attachments WHERE row_id IN (${placeholders}) ORDER BY created_at ASC`
-        ).bind(...batch).all(),
-        env.DB.prepare(
-          `SELECT row_id, COUNT(*) as cnt FROM comments WHERE row_id IN (${placeholders}) GROUP BY row_id`
-        ).bind(...batch).all(),
-      ]);
-      if (attRes.results?.length) attRows.push(...attRes.results);
-      if (cmtRes.results?.length) cmtRows.push(...cmtRes.results);
-    }
+    if (attRes.results?.length) attRows.push(...attRes.results);
+    if (cmtRes.results?.length) cmtRows.push(...cmtRes.results);
   }
 
   const allLinkedIds = [];
@@ -922,7 +1324,8 @@ async function enrichRows(env, requestUrl, rows, databaseId = null) {
   );
 }
 
-async function getFullRow(env, requestUrl, rowId) {
+async function getFullRow(env, requestUrl, rowId, opts = {}) {
+  const includeBacklinks = opts.includeBacklinks !== false;
   const row = await env.DB.prepare(
     `SELECT r.*, d.title as database_title
      FROM rows r JOIN databases d ON d.id = r.database_id
@@ -934,7 +1337,7 @@ async function getFullRow(env, requestUrl, rowId) {
     env.DB.prepare(`SELECT * FROM attachments WHERE row_id = ? ORDER BY created_at ASC`).bind(rowId).all(),
     env.DB.prepare(`SELECT * FROM comments WHERE row_id = ? ORDER BY created_at ASC`).bind(rowId).all(),
     env.DB.prepare(`SELECT id, title, icon, approval_status, updated_at FROM rows WHERE parent_row_id = ? ORDER BY position ASC, created_at ASC`).bind(rowId).all(),
-    resolveBacklinks(env, rowId),
+    includeBacklinks ? resolveBacklinks(env, rowId) : Promise.resolve([]),
   ]);
 
   const attachments = await Promise.all(
@@ -1347,10 +1750,17 @@ async function createRowDomain(env, requestUrl, databaseId, actor, body) {
     ).run();
   }
 
-  return await getFullRow(env, requestUrl, id);
+  if (await ensureD1Optimized(env)) {
+    const linkPairs = collectLinkedDocPairs(props);
+    if (linkPairs.length > 0) {
+      await env.DB.batch(buildSyncRowLinksStatements(env, id, props));
+    }
+  }
+  bumpCacheEpoch();
+  return await getFullRow(env, requestUrl, id, { includeBacklinks: false });
 }
 
-async function updateRowDomain(env, requestUrl, rowId, actor, body) {
+async function updateRowDomain(env, requestUrl, rowId, actor, body, opts = {}) {
   const existing = await env.DB.prepare(`SELECT * FROM rows WHERE id = ?`).bind(rowId).first();
   if (!existing) throw { status: 404, message: "Row not found" };
 
@@ -1412,6 +1822,10 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body) {
     rowId
   ).run();
 
+  if (body.properties && (await ensureD1Optimized(env))) {
+    await env.DB.batch(buildSyncRowLinksStatements(env, rowId, nextProps));
+  }
+
   if (body.submit_for_approval) {
     await env.DB.prepare(
       `INSERT INTO comments (id, row_id, author_name, author_type, action, body)
@@ -1425,7 +1839,10 @@ async function updateRowDomain(env, requestUrl, rowId, actor, body) {
     ).run();
   }
 
-  return await getFullRow(env, requestUrl, rowId);
+  bumpCacheEpoch();
+  return await getFullRow(env, requestUrl, rowId, {
+    includeBacklinks: opts.includeBacklinks !== false,
+  });
 }
 
 async function reviewRowDomain(env, requestUrl, rowId, actor, decision, feedback = "") {
@@ -1463,6 +1880,7 @@ async function reviewRowDomain(env, requestUrl, rowId, actor, decision, feedback
     feedback?.trim() || defaultBody
   ).run();
 
+  bumpCacheEpoch();
   return await getFullRow(env, requestUrl, rowId);
 }
 
@@ -1664,6 +2082,7 @@ async function createTableDomain(env, body) {
     Number(maxPos?.p ?? -1) + 1
   ).run();
   const created = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(id).first();
+  bumpCacheEpoch();
   return serializeDatabase(created);
 }
 
@@ -1685,6 +2104,7 @@ async function updateTableDomain(env, databaseId, body) {
     databaseId
   ).run();
   const updated = await env.DB.prepare(`SELECT * FROM databases WHERE id = ?`).bind(databaseId).first();
+  bumpCacheEpoch();
   return serializeDatabase(updated);
 }
 
@@ -1698,8 +2118,14 @@ async function deleteTableDomain(env, databaseId) {
     `SELECT a.* FROM attachments a JOIN rows r ON r.id = a.row_id WHERE r.database_id = ?`
   ).bind(databaseId).all();
   for (const a of atts.results || []) await deleteStoredFile(env, a);
+  if (await ensureD1Optimized(env)) {
+    await env.DB.prepare(
+      `DELETE FROM row_links WHERE source_row_id IN (SELECT id FROM rows WHERE database_id = ?) OR target_row_id IN (SELECT id FROM rows WHERE database_id = ?)`
+    ).bind(databaseId, databaseId).run();
+  }
   await env.DB.prepare(`DELETE FROM rows WHERE database_id = ?`).bind(databaseId).run();
   await env.DB.prepare(`DELETE FROM databases WHERE id = ?`).bind(databaseId).run();
+  bumpCacheEpoch();
   return { ok: true, deleted_id: databaseId, title: existing.title };
 }
 
@@ -1708,7 +2134,11 @@ async function deleteRowDomain(env, rowId) {
   if (!existing) throw { status: 404, message: "Row not found" };
   const atts = await env.DB.prepare(`SELECT * FROM attachments WHERE row_id = ?`).bind(rowId).all();
   for (const a of atts.results || []) await deleteStoredFile(env, a);
+  if (await ensureD1Optimized(env)) {
+    await env.DB.prepare(`DELETE FROM row_links WHERE source_row_id = ? OR target_row_id = ?`).bind(rowId, rowId).run();
+  }
   await env.DB.prepare(`DELETE FROM rows WHERE id = ?`).bind(rowId).run();
+  bumpCacheEpoch();
   return { ok: true, deleted_id: rowId, title: existing.title };
 }
 
@@ -1720,6 +2150,7 @@ async function deleteRowsBatchDomain(env, rowIds) {
     throw { status: 400, message: "Maximum 100 row_ids per delete_rows_batch call" };
   }
   const uniqueIds = Array.from(new Set(rowIds.map((id) => String(id).trim()).filter(Boolean)));
+  const optReady = await ensureD1Optimized(env);
   let deletedCount = 0;
   for (const batch of chunkArray(uniqueIds, D1_IN_CHUNK)) {
     const placeholders = batch.map(() => "?").join(",");
@@ -1727,11 +2158,17 @@ async function deleteRowsBatchDomain(env, rowIds) {
       `SELECT * FROM attachments WHERE row_id IN (${placeholders})`
     ).bind(...batch).all();
     for (const a of atts.results || []) await deleteStoredFile(env, a);
+    if (optReady) {
+      await env.DB.prepare(
+        `DELETE FROM row_links WHERE source_row_id IN (${placeholders}) OR target_row_id IN (${placeholders})`
+      ).bind(...batch, ...batch).run();
+    }
     const delRes = await env.DB.prepare(
       `DELETE FROM rows WHERE id IN (${placeholders})`
     ).bind(...batch).run();
     deletedCount += Number(delRes.meta?.changes || 0);
   }
+  bumpCacheEpoch();
   return { ok: true, deleted_count: deletedCount, requested_ids: uniqueIds };
 }
 
@@ -1770,8 +2207,8 @@ function buildRowsFilterSql(databaseId, opts = {}) {
   const qTrim = opts.q ? String(opts.q).trim() : "";
   if (qTrim) {
     const pattern = `%${qTrim}%`;
-    where += ` AND (title LIKE ? OR properties_json LIKE ? OR doc_html LIKE ? OR blocks_json LIKE ?)`;
-    binds.push(pattern, pattern, pattern, pattern);
+    where += ` AND (title LIKE ? OR properties_json LIKE ? OR (CASE WHEN doc_html != '' THEN doc_html ELSE blocks_json END) LIKE ?)`;
+    binds.push(pattern, pattern, pattern);
   }
 
   let baseOrderBy = `position ASC, updated_at DESC`;
@@ -1798,6 +2235,7 @@ async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
   const limit = Math.min(500, Math.max(1, parseInt(opts.limit ?? 100, 10) || 100));
   const offset = Math.max(0, parseInt(opts.offset ?? 0, 10) || 0);
   const includeBody = opts.include_body === true || opts.include_body === "true";
+  const optReady = await ensureD1Optimized(env);
 
   const { where, binds, qTrim, orderBy, rankBinds, matchSelect } = buildRowsFilterSql(databaseId, opts);
 
@@ -1806,16 +2244,45 @@ async function queryDatabaseRowsDomain(env, requestUrl, databaseId, opts = {}) {
     : `id, database_id, parent_row_id, title, icon, properties_json, '[]' as blocks_json, '' as doc_html, approval_status, created_by, position, created_at, updated_at`;
 
   const selectBinds = qTrim ? [`%${qTrim}%`, `%${qTrim}%`] : [];
+  const isUnfilteredTopLevel =
+    !qTrim &&
+    !opts.approval_status &&
+    !opts.status &&
+    !opts.filter_col &&
+    !opts.filter_col2 &&
+    !(opts.include_subpages === true || opts.include_subpages === "true");
 
-  const [countRes, rowsRes] = await Promise.all([
-    env.DB.prepare(`SELECT COUNT(*) as cnt FROM rows WHERE ${where}`).bind(...binds).first(),
-    env.DB.prepare(
-      `SELECT ${baseSelectCols}${matchSelect} FROM rows WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
-    ).bind(...selectBinds, ...binds, ...rankBinds, limit, offset).all(),
-  ]);
+  let total = 0;
+  let rawResults = [];
 
-  const total = Number(countRes?.cnt || 0);
-  const rows = await enrichRows(env, requestUrl, rowsRes.results || [], databaseId);
+  if (isUnfilteredTopLevel && optReady) {
+    // Ultra-low-read fast path: reads 1 row from databases.row_count + ONLY `limit` rows via covering index!
+    const [dbCountRes, rowsRes] = await Promise.all([
+      env.DB.prepare(`SELECT row_count as cnt FROM databases WHERE id = ?`).bind(databaseId).first(),
+      env.DB.prepare(
+        `SELECT ${baseSelectCols} FROM rows WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+      ).bind(...binds, limit, offset).all(),
+    ]);
+    rawResults = rowsRes.results || [];
+    total = Number(dbCountRes?.cnt ?? rawResults.length);
+  } else {
+    // Single-pass query using COUNT(*) OVER () so filtered/search queries scan matching rows ONCE instead of TWICE!
+    const rowsRes = await env.DB.prepare(
+      `SELECT ${baseSelectCols}${matchSelect}, COUNT(*) OVER () as __total_cnt
+       FROM rows WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+    ).bind(...selectBinds, ...binds, ...rankBinds, limit, offset).all();
+    rawResults = rowsRes.results || [];
+    if (rawResults.length > 0) {
+      total = Number(rawResults[0].__total_cnt || rawResults.length);
+    } else if (offset > 0) {
+      const countRes = await env.DB.prepare(`SELECT COUNT(*) as cnt FROM rows WHERE ${where}`).bind(...binds).first();
+      total = Number(countRes?.cnt || 0);
+    } else {
+      total = 0;
+    }
+  }
+
+  const rows = await enrichRows(env, requestUrl, rawResults, databaseId);
   const hasMore = offset + rows.length < total;
   return {
     rows,
@@ -1832,60 +2299,38 @@ async function groupDatabaseRowsDomain(env, requestUrl, databaseId, groupByCol, 
   if (!/^[a-zA-Z0-9_-]+$/.test(col)) {
     throw { status: 400, message: "Invalid group_by column identifier" };
   }
+  await ensureD1Optimized(env);
   const requestedPerGroup = Math.min(100, Math.max(1, parseInt(opts.per_group_limit ?? 25, 10) || 25));
   const { where, binds, qTrim, orderBy, rankBinds, matchSelect } = buildRowsFilterSql(databaseId, opts);
 
   const grpExpr = `COALESCE(CAST(json_extract(properties_json, '$."${col}"') AS TEXT), '')`;
-
-  // 1. True per-group counts across the entire table (respecting active filters/search)
-  const countsRes = await env.DB.prepare(
-    `SELECT ${grpExpr} as grp, COUNT(*) as cnt FROM rows WHERE ${where} GROUP BY grp`
-  ).bind(...binds).all();
-
-  const countRows = countsRes.results || [];
-  let grandTotal = 0;
-  const countsMap = new Map();
-  for (const r of countRows) {
-    const key = String(r.grp ?? "");
-    const cnt = Number(r.cnt || 0);
-    countsMap.set(key, cnt);
-    grandTotal += cnt;
-  }
-
-  // Cap initial rows per group slightly when there are dozens of columns (e.g. 92 problem areas)
-  const effectivePerGroup = countRows.length > 30 ? Math.min(requestedPerGroup, 10) : requestedPerGroup;
-
   const baseSelectCols = `id, database_id, parent_row_id, title, icon, properties_json, '[]' as blocks_json, '' as doc_html, approval_status, created_by, position, created_at, updated_at`;
   const selectBinds = qTrim ? [`%${qTrim}%`, `%${qTrim}%`] : [];
 
-  // 2. Top N rows per group via SQLite window function
+  // Single-pass SQLite window query computes BOTH per-group totals AND top N rows per group in ONE table scan (50% fewer D1 reads!)
   const rankedRes = await env.DB.prepare(
     `WITH ranked AS (
        SELECT ${baseSelectCols}${matchSelect},
               ${grpExpr} as __grp,
+              COUNT(*) OVER (PARTITION BY ${grpExpr}) as __grp_total,
               ROW_NUMBER() OVER (PARTITION BY ${grpExpr} ORDER BY ${orderBy}) as __rn
        FROM rows
        WHERE ${where}
      )
      SELECT * FROM ranked WHERE __rn <= ? ORDER BY __grp, __rn`
-  ).bind(...selectBinds, ...rankBinds, ...binds, effectivePerGroup).all();
+  ).bind(...selectBinds, ...rankBinds, ...binds, requestedPerGroup).all();
 
   const rawRows = rankedRes.results || [];
   const hydrated = await enrichRows(env, requestUrl, rawRows, databaseId);
 
   const groups = {};
-  for (const [grpKey, cnt] of countsMap.entries()) {
-    groups[grpKey] = {
-      total: cnt,
-      rows: [],
-      has_more: cnt > 0,
-      next_offset: 0,
-    };
-  }
+  let grandTotal = 0;
   for (let i = 0; i < rawRows.length; i++) {
     const grpKey = String(rawRows[i].__grp ?? "");
+    const grpTotal = Number(rawRows[i].__grp_total || 0);
     if (!groups[grpKey]) {
-      groups[grpKey] = { total: 0, rows: [], has_more: false, next_offset: null };
+      groups[grpKey] = { total: grpTotal, rows: [], has_more: false, next_offset: null };
+      grandTotal += grpTotal;
     }
     groups[grpKey].rows.push(hydrated[i]);
   }
@@ -1898,7 +2343,7 @@ async function groupDatabaseRowsDomain(env, requestUrl, databaseId, groupByCol, 
   return {
     group_by: col,
     total: grandTotal,
-    per_group_limit: effectivePerGroup,
+    per_group_limit: requestedPerGroup,
     groups,
   };
 }
@@ -2015,6 +2460,18 @@ async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, 
     }
 
     summary.push({ id, title, position: pos, approval_status: approvalStatus });
+
+    const linkPairs = collectLinkedDocPairs(props);
+    if (linkPairs.length > 0 && d1OptStatus === "ready") {
+      for (const p of linkPairs) {
+        if (p.targetId === id) continue;
+        stmts.push(
+          env.DB.prepare(
+            `INSERT OR IGNORE INTO row_links (source_row_id, target_row_id, column_id) VALUES (?, ?, ?)`
+          ).bind(id, p.targetId, p.columnId)
+        );
+      }
+    }
   }
 
   if (anyColumnsChanged) {
@@ -2027,6 +2484,7 @@ async function createRowsBatchDomain(env, requestUrl, databaseId, actor, items, 
   if (stmts.length > 0) {
     await env.DB.batch(stmts);
   }
+  bumpCacheEpoch();
 
   const rowIds = summary.map((s) => s.id);
   if (returnFullRows && rowIds.length > 0) {
@@ -2326,11 +2784,19 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
 
   switch (toolName) {
     case "list_tables": {
-      const res = await env.DB.prepare(
-        `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id AND r.parent_row_id IS NULL) as row_count
-         FROM databases d ORDER BY d.position ASC, d.created_at ASC`
-      ).all();
-      let tables = (res.results || []).map(serializeDatabase);
+      const optReady = await ensureD1Optimized(env);
+      const cached = await edgeCacheGet("/mcp/list_tables");
+      let tables = cached;
+      if (!tables) {
+        const res = await env.DB.prepare(
+          optReady
+            ? `SELECT d.* FROM databases d ORDER BY d.position ASC, d.created_at ASC`
+            : `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id AND r.parent_row_id IS NULL) as row_count
+               FROM databases d ORDER BY d.position ASC, d.created_at ASC`
+        ).all();
+        tables = (res.results || []).map(serializeDatabase);
+        await edgeCachePut("/mcp/list_tables", tables, 30);
+      }
       if (args.folder !== undefined && args.folder !== null && String(args.folder).trim() !== "") {
         const f = String(args.folder).trim().toLowerCase();
         tables = tables.filter((t) => (t.folder || "").toLowerCase() === f);
@@ -2380,7 +2846,9 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
       );
     }
     case "update_row_page": {
-      return await updateRowDomain(env, requestUrl, args.row_id, actor, args);
+      return await updateRowDomain(env, requestUrl, args.row_id, actor, args, {
+        includeBacklinks: Boolean(args.include_backlinks),
+      });
     }
     case "delete_row": {
       return await deleteRowDomain(env, args.row_id);
@@ -2409,6 +2877,7 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
       return await reviewRowDomain(env, requestUrl, args.row_id, actor, "needs_approval", args.note || "");
     }
     case "check_approvals": {
+      await ensureD1Optimized(env);
       const f = args.filter || "all";
       let sql = `SELECT r.*, d.title as database_title FROM rows r JOIN databases d ON d.id = r.database_id WHERE `;
       const binds = [];
@@ -2421,12 +2890,24 @@ async function executeMcpTool(env, requestUrl, actor, toolName, args = {}) {
       sql += ` ORDER BY r.updated_at DESC LIMIT 50`;
       const res = await env.DB.prepare(sql).bind(...binds).all();
       const rows = await enrichRows(env, requestUrl, res.results || []);
-      // Include latest comments for feedback visibility
-      for (const r of rows) {
+      // Single batched comments query instead of N+1 per-row queries
+      const rowIds = rows.map((r) => r.id);
+      const cmtByRow = new Map();
+      for (const batch of chunkArray(rowIds, D1_IN_CHUNK)) {
+        const placeholders = batch.map(() => "?").join(",");
         const cmts = await env.DB.prepare(
-          `SELECT * FROM comments WHERE row_id = ? ORDER BY created_at DESC LIMIT 5`
-        ).bind(r.id).all();
-        r.recent_comments = cmts.results || [];
+          `SELECT * FROM comments WHERE row_id IN (${placeholders}) ORDER BY created_at DESC`
+        ).bind(...batch).all();
+        for (const c of cmts.results || []) {
+          const list = cmtByRow.get(c.row_id) || [];
+          if (list.length < 5) {
+            list.push(c);
+            cmtByRow.set(c.row_id, list);
+          }
+        }
+      }
+      for (const r of rows) {
+        r.recent_comments = cmtByRow.get(r.id) || [];
       }
       return rows;
     }
@@ -2508,6 +2989,16 @@ async function handleMcpRequest(request, env) {
   }
 
   if (method === "tools/call") {
+    if (!checkAgentRateLimit(actor.id)) {
+      return jsonResponse(request, {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: `Rate limit exceeded (${AGENT_RPM_LIMIT} calls/min). Slow down and batch writes using create_rows_batch.` }],
+        },
+      }, 429);
+    }
     try {
       const output = await executeMcpTool(env, request.url, wrappedActor, params.name, params.arguments || {});
       return jsonResponse(request, {
@@ -2518,6 +3009,16 @@ async function handleMcpRequest(request, env) {
         },
       });
     } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse(request, {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: `Cloudflare D1 free daily limit reached. Pause all retries until ${D1_QUOTA_RESET_LABEL}.` }],
+          },
+        }, 429, degradedHeaders());
+      }
       return jsonResponse(request, {
         jsonrpc: "2.0",
         id,
@@ -2555,8 +3056,21 @@ export default {
           ok: true,
           service: "slate-api",
           storage: env.MEDIA_R2 ? "r2" : "kv",
+          d1_optimized: d1OptStatus,
           timestamp: new Date().toISOString(),
         });
+      }
+
+      // Internal D1 Optimization trigger (guarded by APP_SECRET header or admin session)
+      if (path === "/api/internal/optimize" && method === "POST") {
+        const secret = request.headers.get("X-Bootstrap-Secret") || "";
+        const secretOk = Boolean(env.APP_SECRET && constantTimeEqual(secret, env.APP_SECRET));
+        const sessionUser = secretOk ? null : await getSessionUser(request, env);
+        if (!secretOk && sessionUser?.role !== "admin") {
+          return errorResponse(request, "Forbidden", 403);
+        }
+        const ok = await ensureD1Optimized(env, true);
+        return jsonResponse(request, { ok, d1_optimized: d1OptStatus });
       }
 
       // Streamable HTTP MCP endpoint
@@ -2590,10 +3104,12 @@ export default {
           await env.DB.prepare(
             `INSERT INTO users (id, email, name, password_hash, role) VALUES (?, ?, ?, ?, 'admin')`
           ).bind(adminId, email, name, pwHash).run();
-          admin = { id: adminId, email, name, role: "admin" };
+          admin = { id: adminId, email, name, role: "admin", password_hash: pwHash };
         } else if (body.reset_password) {
           await env.DB.prepare(`UPDATE users SET password_hash = ?, role = 'admin' WHERE id = ?`).bind(pwHash, admin.id).run();
+          admin.password_hash = pwHash;
         }
+        await saveUserToKv(env, admin);
 
         // Create default Orca Agent key if none exists
         let createdAgentKey = null;
@@ -2701,25 +3217,64 @@ export default {
         return jsonResponse(request, { ok: true, admin_email: email, orca_api_key: createdAgentKey });
       }
 
-      // ── Auth Routes ──
+      // ── Auth Routes (KV-first + Stateless HMAC v2 Sessions — survives D1 quota exhaustion!) ──
       if (path === "/api/auth/login" && method === "POST") {
         const body = await request.json();
         const email = String(body.email || "").trim().toLowerCase();
         const password = String(body.password || "");
         if (!email || !password) return errorResponse(request, "Email and password are required", 400);
 
-        const user = await env.DB.prepare(`SELECT * FROM users WHERE email = ?`).bind(email).first();
-        if (!user || !(await verifyPassword(password, user.password_hash))) {
+        let user = null;
+        let verified = false;
+        let d1Degraded = false;
+
+        // 1. Check KV auth mirror first (0 D1 reads, works even when D1 is exhausted!)
+        if (env.MEDIA_KV) {
+          try {
+            const kvUser = await env.MEDIA_KV.get(`auth:user:${email}`, "json");
+            if (kvUser && (await verifyPassword(password, kvUser.password_hash))) {
+              user = kvUser;
+              verified = true;
+            }
+          } catch {}
+        }
+
+        // 2. Fall back to D1 if KV missed or password didn't match cached hash
+        if (!verified) {
+          try {
+            const dbUser = await env.DB.prepare(`SELECT * FROM users WHERE email = ?`).bind(email).first();
+            if (dbUser && (await verifyPassword(password, dbUser.password_hash))) {
+              user = dbUser;
+              verified = true;
+              await saveUserToKv(env, dbUser);
+            }
+          } catch (err) {
+            if (isD1QuotaError(err)) {
+              d1Degraded = true;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (!verified || !user) {
+          if (d1Degraded) {
+            return jsonResponse(
+              request,
+              {
+                error: `Invalid credentials or account not yet cached for D1-free login. If you're a new member, try again after ${D1_QUOTA_RESET_LABEL}.`,
+                degraded: true,
+                degraded_reason: "d1_quota",
+              },
+              401,
+              degradedHeaders()
+            );
+          }
           return errorResponse(request, "Invalid email or password", 401);
         }
 
-        const rawToken = randomHex(32);
-        const tokenHash = await sha256Hex(rawToken);
-        const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-        await env.DB.prepare(
-          `INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)`
-        ).bind(makeId("ses"), user.id, tokenHash, expiresAt).run();
-
+        // Issue stateless HMAC-signed v2 session token (0 D1 writes, 0 D1 reads on every future request!)
+        const rawToken = await issueSessionToken(env.APP_SECRET, user);
         const cookie = `slate_session=${rawToken}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${SESSION_TTL_SECONDS}`;
         return jsonResponse(
           request,
@@ -2737,7 +3292,17 @@ export default {
         const token = cookies.slate_session || request.headers.get("X-Slate-Session");
         if (token) {
           const tokenHash = await sha256Hex(token);
-          await env.DB.prepare(`DELETE FROM sessions WHERE token_hash = ?`).bind(tokenHash).run();
+          revokedTokenHashes.add(tokenHash);
+          if (!token.startsWith("v2.")) {
+            if (env.MEDIA_KV) {
+              try {
+                await env.MEDIA_KV.delete(`auth:session:${tokenHash}`);
+              } catch {}
+            }
+            try {
+              await env.DB.prepare(`DELETE FROM sessions WHERE token_hash = ?`).bind(tokenHash).run();
+            } catch {}
+          }
         }
         return jsonResponse(
           request,
@@ -2754,6 +3319,7 @@ export default {
           user,
           workerUrl: env.PUBLIC_WORKER_URL || url.origin,
           storageBackend: env.MEDIA_R2 ? "r2" : "kv",
+          d1Optimized: d1OptStatus === "ready",
         });
       }
 
@@ -2774,9 +3340,12 @@ export default {
         }
 
         if (path === "/api/agent/tables" && method === "GET") {
+          const optReady = await ensureD1Optimized(env);
           const res = await env.DB.prepare(
-            `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id) as row_count
-             FROM databases d ORDER BY d.position ASC`
+            optReady
+              ? `SELECT d.* FROM databases d ORDER BY d.position ASC`
+              : `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id) as row_count
+                 FROM databases d ORDER BY d.position ASC`
           ).all();
           return jsonResponse(request, { tables: (res.results || []).map(serializeDatabase) });
         }
@@ -3049,10 +3618,31 @@ export default {
 
       // ── Team Management ──
       if (path === "/api/team" && method === "GET") {
-        const res = await env.DB.prepare(
-          `SELECT id, email, name, role, created_at FROM users ORDER BY created_at ASC`
-        ).all();
-        return jsonResponse(request, { members: res.results || [] });
+        try {
+          const res = await env.DB.prepare(
+            `SELECT id, email, name, role, created_at FROM users ORDER BY created_at ASC`
+          ).all();
+          const payload = { members: res.results || [] };
+          await saveSnapshotThrottled(env, "team", payload);
+          return jsonResponse(request, payload);
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            const snap = await loadSnapshot(env, "team");
+            return jsonResponse(
+              request,
+              {
+                ...(snap?.data || { members: [user] }),
+                degraded: true,
+                degraded_reason: "d1_quota",
+                snapshot_at: snap?.saved_at || null,
+                reset_at: D1_QUOTA_RESET_LABEL,
+              },
+              200,
+              degradedHeaders(snap?.saved_at)
+            );
+          }
+          throw err;
+        }
       }
 
       if (path === "/api/team" && method === "POST") {
@@ -3070,10 +3660,12 @@ export default {
 
         const id = makeId("usr");
         const pwHash = await hashPassword(password);
+        const createdAt = new Date().toISOString();
         await env.DB.prepare(
           `INSERT INTO users (id, email, name, password_hash, role) VALUES (?, ?, ?, ?, ?)`
         ).bind(id, email, name, pwHash, role).run();
-        return jsonResponse(request, { member: { id, email, name, role, created_at: new Date().toISOString() } }, 201);
+        await saveUserToKv(env, { id, email, name, role, password_hash: pwHash, created_at: createdAt });
+        return jsonResponse(request, { member: { id, email, name, role, created_at: createdAt } }, 201);
       }
 
       const teamIdMatch = path.match(/^\/api\/team\/([^/]+)$/);
@@ -3091,6 +3683,14 @@ export default {
         await env.DB.prepare(
           `UPDATE users SET name = ?, role = ?, password_hash = ? WHERE id = ?`
         ).bind(nextName, nextRole, nextHash, targetId).run();
+        await saveUserToKv(env, {
+          id: targetId,
+          email: existing.email,
+          name: nextName,
+          role: nextRole,
+          password_hash: nextHash,
+          created_at: existing.created_at,
+        });
         return jsonResponse(request, { ok: true, member: { id: targetId, email: existing.email, name: nextName, role: nextRole } });
       }
 
@@ -3098,16 +3698,40 @@ export default {
         if (user.role !== "admin") return errorResponse(request, "Admin access required", 403);
         const targetId = teamIdMatch[1];
         if (targetId === user.id) return errorResponse(request, "You cannot remove your own admin account", 400);
+        const existing = await env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(targetId).first();
         await env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(targetId).run();
+        if (existing?.email) await deleteUserFromKv(env, existing.email);
         return jsonResponse(request, { ok: true });
       }
 
       // ── Agent Keys ──
       if (path === "/api/agents" && method === "GET") {
-        const res = await env.DB.prepare(
-          `SELECT id, name, key_prefix, permissions, last_seen_at, created_at FROM agent_keys ORDER BY created_at DESC`
-        ).all();
-        return jsonResponse(request, { agents: res.results || [], mcp_tools: MCP_TOOLS });
+        try {
+          const res = await env.DB.prepare(
+            `SELECT id, name, key_prefix, permissions, last_seen_at, created_at FROM agent_keys ORDER BY created_at DESC`
+          ).all();
+          const payload = { agents: res.results || [], mcp_tools: MCP_TOOLS };
+          await saveSnapshotThrottled(env, "agents", { agents: res.results || [] });
+          return jsonResponse(request, payload);
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            const snap = await loadSnapshot(env, "agents");
+            return jsonResponse(
+              request,
+              {
+                agents: snap?.data?.agents || [],
+                mcp_tools: MCP_TOOLS,
+                degraded: true,
+                degraded_reason: "d1_quota",
+                snapshot_at: snap?.saved_at || null,
+                reset_at: D1_QUOTA_RESET_LABEL,
+              },
+              200,
+              degradedHeaders(snap?.saved_at)
+            );
+          }
+          throw err;
+        }
       }
 
       if (path === "/api/agents" && method === "POST") {
@@ -3118,50 +3742,104 @@ export default {
         const keyHash = await sha256Hex(rawKey);
         const keyPrefix = `${rawKey.slice(0, 14)}••••${rawKey.slice(-4)}`;
         const id = makeId("agk");
+        const createdAt = new Date().toISOString();
         await env.DB.prepare(
           `INSERT INTO agent_keys (id, name, key_prefix, key_hash, permissions, created_by)
            VALUES (?, ?, ?, ?, ?, ?)`
         ).bind(id, name, keyPrefix, keyHash, permissions, user.id).run();
-        return jsonResponse(request, {
-          agent: { id, name, key_prefix: keyPrefix, permissions, last_seen_at: null, created_at: new Date().toISOString() },
-          raw_key: rawKey,
-        }, 201);
+        const agentObj = { id, name, key_prefix: keyPrefix, permissions, last_seen_at: null, created_at: createdAt };
+        await saveAgentToKv(env, keyHash, agentObj);
+        return jsonResponse(request, { agent: agentObj, raw_key: rawKey }, 201);
       }
 
       const agentIdMatch = path.match(/^\/api\/agents\/([^/]+)$/);
       if (agentIdMatch && method === "DELETE") {
+        const existing = await env.DB.prepare(`SELECT key_hash FROM agent_keys WHERE id = ?`).bind(agentIdMatch[1]).first();
         await env.DB.prepare(`DELETE FROM agent_keys WHERE id = ?`).bind(agentIdMatch[1]).run();
+        if (existing?.key_hash) await deleteAgentFromKv(env, existing.key_hash);
         return jsonResponse(request, { ok: true });
       }
 
       // ── Databases (Tables) ──
       if (path === "/api/databases" && method === "GET") {
-        const [dbsRes, pendingRes] = await Promise.all([
-          env.DB.prepare(
-            `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id AND r.parent_row_id IS NULL) as row_count
-             FROM databases d WHERE COALESCE(d.kind, 'table') = 'table' ORDER BY d.position ASC, d.created_at ASC`
-          ).all(),
-          env.DB.prepare(`SELECT COUNT(*) as cnt FROM rows WHERE approval_status = 'needs_approval'`).first(),
-        ]);
-        return jsonResponse(request, {
-          databases: (dbsRes.results || []).map(serializeDatabase),
-          pending_approvals: Number(pendingRes?.cnt || 0),
-        });
+        try {
+          const cached = await edgeCacheGet("/api/databases");
+          if (cached) return jsonResponse(request, cached);
+          const optReady = await ensureD1Optimized(env);
+          const [dbsRes, pendingRes] = await Promise.all([
+            env.DB.prepare(
+              optReady
+                ? `SELECT d.* FROM databases d WHERE COALESCE(d.kind, 'table') = 'table' ORDER BY d.position ASC, d.created_at ASC`
+                : `SELECT d.*, (SELECT COUNT(*) FROM rows r WHERE r.database_id = d.id AND r.parent_row_id IS NULL) as row_count
+                   FROM databases d WHERE COALESCE(d.kind, 'table') = 'table' ORDER BY d.position ASC, d.created_at ASC`
+            ).all(),
+            env.DB.prepare(`SELECT COUNT(*) as cnt FROM rows WHERE approval_status = 'needs_approval'`).first(),
+          ]);
+          const payload = {
+            databases: (dbsRes.results || []).map(serializeDatabase),
+            pending_approvals: Number(pendingRes?.cnt || 0),
+          };
+          await edgeCachePut("/api/databases", payload, 30);
+          await saveSnapshotThrottled(env, "databases", payload);
+          return jsonResponse(request, payload);
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            const snap = await loadSnapshot(env, "databases");
+            return jsonResponse(
+              request,
+              {
+                ...(snap?.data || { databases: [], pending_approvals: 0 }),
+                degraded: true,
+                degraded_reason: "d1_quota",
+                snapshot_at: snap?.saved_at || null,
+                reset_at: D1_QUOTA_RESET_LABEL,
+              },
+              200,
+              degradedHeaders(snap?.saved_at)
+            );
+          }
+          throw err;
+        }
       }
 
       // ── Standalone Docs & Notes ──
       if (path === "/api/docs" && method === "GET") {
-        const [docDb, rowsRes] = await Promise.all([
-          env.DB.prepare(`SELECT * FROM databases WHERE id = 'db_workspace_docs'`).first(),
-          env.DB.prepare(
-            `SELECT * FROM rows WHERE database_id = 'db_workspace_docs' AND parent_row_id IS NULL ORDER BY updated_at DESC`
-          ).all(),
-        ]);
-        const docs = await enrichRows(env, request.url, rowsRes.results || []);
-        return jsonResponse(request, {
-          database: docDb ? serializeDatabase(docDb) : null,
-          docs,
-        });
+        try {
+          const cached = await edgeCacheGet("/api/docs");
+          if (cached) return jsonResponse(request, cached);
+          await ensureD1Optimized(env);
+          const [docDb, rowsRes] = await Promise.all([
+            env.DB.prepare(`SELECT * FROM databases WHERE id = 'db_workspace_docs'`).first(),
+            env.DB.prepare(
+              `SELECT * FROM rows WHERE database_id = 'db_workspace_docs' AND parent_row_id IS NULL ORDER BY updated_at DESC`
+            ).all(),
+          ]);
+          const docs = await enrichRows(env, request.url, rowsRes.results || []);
+          const payload = {
+            database: docDb ? serializeDatabase(docDb) : null,
+            docs,
+          };
+          await edgeCachePut("/api/docs", payload, 30);
+          await saveSnapshotThrottled(env, "docs", payload);
+          return jsonResponse(request, payload);
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            const snap = await loadSnapshot(env, "docs");
+            return jsonResponse(
+              request,
+              {
+                ...(snap?.data || { database: null, docs: [] }),
+                degraded: true,
+                degraded_reason: "d1_quota",
+                snapshot_at: snap?.saved_at || null,
+                reset_at: D1_QUOTA_RESET_LABEL,
+              },
+              200,
+              degradedHeaders(snap?.saved_at)
+            );
+          }
+          throw err;
+        }
       }
 
       if (path === "/api/docs" && method === "POST") {
@@ -3191,6 +3869,7 @@ export default {
       // ── Rows & Pages ──
       const dbRowsMatch = path.match(/^\/api\/databases\/([^/]+)\/rows$/);
       if (dbRowsMatch && method === "GET") {
+        const dbId = dbRowsMatch[1];
         const groupBy = url.searchParams.get("group_by");
         const queryOpts = {
           limit: url.searchParams.get("limit") || 100,
@@ -3206,10 +3885,61 @@ export default {
           include_subpages: url.searchParams.get("include_subpages") === "true",
           include_body: url.searchParams.get("include_body") === "true",
         };
-        const result = groupBy
-          ? await groupDatabaseRowsDomain(env, request.url, dbRowsMatch[1], groupBy, queryOpts)
-          : await queryDatabaseRowsDomain(env, request.url, dbRowsMatch[1], queryOpts);
-        return jsonResponse(request, result);
+        const isDefaultView =
+          !queryOpts.q &&
+          !queryOpts.status &&
+          !queryOpts.filter_col &&
+          !queryOpts.filter_col2 &&
+          !queryOpts.include_subpages &&
+          Number(queryOpts.offset || 0) === 0;
+        const cacheKey = `${path}${url.search}`;
+        const snapKey = groupBy ? `board:${dbId}:${groupBy}` : `rows:${dbId}`;
+        try {
+          const cached = await edgeCacheGet(cacheKey);
+          if (cached) return jsonResponse(request, cached);
+          const result = groupBy
+            ? await groupDatabaseRowsDomain(env, request.url, dbId, groupBy, queryOpts)
+            : await queryDatabaseRowsDomain(env, request.url, dbId, queryOpts);
+          await edgeCachePut(cacheKey, result, 30);
+          if (isDefaultView) {
+            await saveSnapshotThrottled(env, snapKey, result);
+          }
+          return jsonResponse(request, result);
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            const snap = await loadSnapshot(env, snapKey);
+            if (snap?.data) {
+              return jsonResponse(
+                request,
+                {
+                  ...snap.data,
+                  degraded: true,
+                  degraded_reason: "d1_quota",
+                  snapshot_at: snap.saved_at,
+                  reset_at: D1_QUOTA_RESET_LABEL,
+                },
+                200,
+                degradedHeaders(snap.saved_at)
+              );
+            }
+            const emptyPayload = groupBy
+              ? { group_by: groupBy, total: 0, per_group_limit: 25, groups: {} }
+              : { rows: [], total: 0, limit: 60, offset: 0, has_more: false, next_offset: null };
+            return jsonResponse(
+              request,
+              {
+                ...emptyPayload,
+                degraded: true,
+                degraded_reason: "d1_quota",
+                snapshot_at: null,
+                reset_at: D1_QUOTA_RESET_LABEL,
+              },
+              200,
+              degradedHeaders()
+            );
+          }
+          throw err;
+        }
       }
 
       if (dbRowsMatch && method === "POST") {
@@ -3219,15 +3949,40 @@ export default {
       }
 
       if (path === "/api/approvals" && method === "GET") {
-        const res = await env.DB.prepare(
-          `SELECT r.*, d.title as database_title
-           FROM rows r JOIN databases d ON d.id = r.database_id
-           WHERE r.approval_status != 'none'
-           ORDER BY CASE r.approval_status WHEN 'needs_approval' THEN 0 WHEN 'changes_requested' THEN 1 ELSE 2 END, r.updated_at DESC
-           LIMIT 100`
-        ).all();
-        const rows = await enrichRows(env, request.url, res.results || []);
-        return jsonResponse(request, { items: rows });
+        try {
+          const cached = await edgeCacheGet("/api/approvals");
+          if (cached) return jsonResponse(request, cached);
+          await ensureD1Optimized(env);
+          const res = await env.DB.prepare(
+            `SELECT r.*, d.title as database_title
+             FROM rows r JOIN databases d ON d.id = r.database_id
+             WHERE r.approval_status != 'none'
+             ORDER BY CASE r.approval_status WHEN 'needs_approval' THEN 0 WHEN 'changes_requested' THEN 1 ELSE 2 END, r.updated_at DESC
+             LIMIT 100`
+          ).all();
+          const rows = await enrichRows(env, request.url, res.results || []);
+          const payload = { items: rows };
+          await edgeCachePut("/api/approvals", payload, 30);
+          await saveSnapshotThrottled(env, "approvals", payload);
+          return jsonResponse(request, payload);
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            const snap = await loadSnapshot(env, "approvals");
+            return jsonResponse(
+              request,
+              {
+                ...(snap?.data || { items: [] }),
+                degraded: true,
+                degraded_reason: "d1_quota",
+                snapshot_at: snap?.saved_at || null,
+                reset_at: D1_QUOTA_RESET_LABEL,
+              },
+              200,
+              degradedHeaders(snap?.saved_at)
+            );
+          }
+          throw err;
+        }
       }
 
       if (path === "/api/rows/lookup" && method === "GET") {
@@ -3260,17 +4015,34 @@ export default {
         const res = await env.DB.prepare(
           `SELECT r.id, r.database_id, r.title, r.icon, r.approval_status, r.updated_at, d.title as database_title
            FROM rows r JOIN databases d ON d.id = r.database_id
-           WHERE r.title LIKE ? OR r.blocks_json LIKE ? OR r.doc_html LIKE ? OR r.properties_json LIKE ?
-           ORDER BY r.updated_at DESC LIMIT 25`
+           WHERE r.title LIKE ? OR r.properties_json LIKE ? OR (CASE WHEN r.doc_html != '' THEN r.doc_html ELSE r.blocks_json END) LIKE ?
+           ORDER BY CASE WHEN LOWER(r.title) LIKE LOWER(?) THEN 0 ELSE 1 END, r.updated_at DESC LIMIT 25`
         ).bind(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`).all();
         return jsonResponse(request, { results: res.results || [] });
       }
 
       const rowIdMatch = path.match(/^\/api\/rows\/([^/]+)$/);
       if (rowIdMatch && method === "GET") {
-        const row = await getFullRow(env, request.url, rowIdMatch[1]);
-        if (!row) return errorResponse(request, "Row not found", 404);
-        return jsonResponse(request, { row });
+        const rowId = rowIdMatch[1];
+        try {
+          const row = await getFullRow(env, request.url, rowId);
+          if (!row) return errorResponse(request, "Row not found", 404);
+          return jsonResponse(request, { row });
+        } catch (err) {
+          if (isD1QuotaError(err)) {
+            return jsonResponse(
+              request,
+              {
+                error: `Cloudflare D1 free daily limit reached — full page details will resume at ${D1_QUOTA_RESET_LABEL}.`,
+                degraded: true,
+                degraded_reason: "d1_quota",
+              },
+              503,
+              degradedHeaders()
+            );
+          }
+          throw err;
+        }
       }
 
       if (rowIdMatch && method === "PATCH") {
@@ -3283,7 +4055,11 @@ export default {
         const id = rowIdMatch[1];
         const atts = await env.DB.prepare(`SELECT * FROM attachments WHERE row_id = ?`).bind(id).all();
         for (const a of atts.results || []) await deleteStoredFile(env, a);
+        if (await ensureD1Optimized(env)) {
+          await env.DB.prepare(`DELETE FROM row_links WHERE source_row_id = ? OR target_row_id = ?`).bind(id, id).run();
+        }
         await env.DB.prepare(`DELETE FROM rows WHERE id = ?`).bind(id).run();
+        bumpCacheEpoch();
         return jsonResponse(request, { ok: true });
       }
 
@@ -3337,6 +4113,19 @@ export default {
     } catch (err) {
       if (err && typeof err === "object" && "status" in err) {
         return errorResponse(request, err.message, err.status);
+      }
+      if (isD1QuotaError(err)) {
+        return jsonResponse(
+          request,
+          {
+            error: `Cloudflare D1 free daily limit reached — workspace is in read-only mode until ${D1_QUOTA_RESET_LABEL}.`,
+            degraded: true,
+            degraded_reason: "d1_quota",
+            reset_at: D1_QUOTA_RESET_LABEL,
+          },
+          503,
+          degradedHeaders()
+        );
       }
       console.error(JSON.stringify({ level: "error", path, method, error: err?.message || String(err) }));
       return errorResponse(request, err?.message || "Internal Server Error", 500);
