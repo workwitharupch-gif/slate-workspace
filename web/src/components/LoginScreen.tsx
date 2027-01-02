@@ -80,7 +80,7 @@ export function LoginScreen({ onSuccess }: { onSuccess: (user: User) => void }) 
           </div>
 
           {error && (
-            <div className="text-[13px] text-[#B42318] bg-[#FDECEC] border border-[#F7C6C6] rounded-lg px-3 py-2">
+            <div className="text-[13px] text-[#B42318] bg-[#FDECEC] border border-[#F7C6C6] rounded-lg px-3 py-2 break-words">
               {error}
             </div>
           )}

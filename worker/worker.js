@@ -3073,6 +3073,32 @@ export default {
         return jsonResponse(request, { ok, d1_optimized: d1OptStatus });
       }
 
+      // Internal KV-only Auth Seed (guarded by APP_SECRET header — 0 D1 calls, unblocks login even during D1 lockout)
+      if (path === "/api/internal/seed-kv-auth" && method === "POST") {
+        const secret = request.headers.get("X-Bootstrap-Secret") || "";
+        if (!env.APP_SECRET || !constantTimeEqual(secret, env.APP_SECRET)) {
+          return errorResponse(request, "Forbidden", 403);
+        }
+        const body = await request.json();
+        const email = String(body.email || "").trim().toLowerCase();
+        const password = String(body.password || "");
+        const name = String(body.name || "Arup").trim();
+        const role = body.role === "member" ? "member" : "admin";
+        if (!email || !password) return errorResponse(request, "email and password required", 400);
+        const existingKv = env.MEDIA_KV ? await env.MEDIA_KV.get(`auth:user:${email}`, "json") : null;
+        const pwHash = await hashPassword(password);
+        const userObj = {
+          id: existingKv?.id || body.id || makeId("usr"),
+          email,
+          name,
+          role,
+          password_hash: pwHash,
+          created_at: existingKv?.created_at || new Date().toISOString(),
+        };
+        await saveUserToKv(env, userObj);
+        return jsonResponse(request, { ok: true, email, role });
+      }
+
       // Streamable HTTP MCP endpoint
       if (path === "/api/mcp" || path === "/mcp") {
         return await handleMcpRequest(request, env);
